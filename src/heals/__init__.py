@@ -1,0 +1,287 @@
+"""The heals probe for Python services.
+
+Register the remedies your service allows, report what goes wrong, and the
+healer can run those remedies for you: signed by the healer, checked here
+first::
+
+    import heals
+
+    probe = heals.Probe(heals.Config(
+        patient="payments",
+        healer="healer.internal:7443",
+        credentials=heals.client_tls("probe.crt", "probe.key", "ca.crt"),
+        healer_keys=["/etc/heals/healer.pub.json"],
+    ))
+    probe.remedy(heals.Remedy(
+        name="quarantine_message",
+        level=2,
+        description="Move the message at the head of the queue to the dead-letter list.",
+        apply=lambda params: queue.quarantine_head(),
+        rollback=lambda message: queue.restore(message),
+    ))
+    probe.start()
+    probe.crash("consumer", "payments", err)
+
+The probe dials out to the healer (the service opens no port), streams
+signals with delivery acknowledgements, and runs a treatment step only after
+the admission checks every heals probe runs, in the same order: a valid
+signature from a pinned healer key, this patient, not expired, not
+replayed, a registered remedy, the kill switch off, within the rate limit,
+and the remedy's own validation.
+"""
+
+from __future__ import annotations
+
+import secrets
+import threading
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+
+import grpc
+from google.protobuf.struct_pb2 import Struct
+from google.protobuf.timestamp_pb2 import Timestamp
+
+from . import _admission
+from ._fingerprint import fingerprint
+from ._link import PROTOCOL_VERSION, Link
+from ._pb import probe_pb2 as pb
+from ._treat import Executor
+from ._types import BlastRadius, Domain, Params, Remedy, Reversibility, Signal
+
+__all__ = [
+    "PROTOCOL_VERSION",
+    "VERSION",
+    "BlastRadius",
+    "Config",
+    "Domain",
+    "HealsError",
+    "Params",
+    "Probe",
+    "Remedy",
+    "Reversibility",
+    "Signal",
+    "Status",
+    "client_tls",
+    "fingerprint",
+]
+
+#: Version of this SDK, sent in Hello.
+VERSION = "0.1.0"
+
+_SEVERITIES = ("debug", "info", "warning", "error", "critical")
+
+
+class HealsError(Exception):
+    """A misuse of the probe: bad config, a bad remedy, a bad signal."""
+
+
+@dataclass
+class Config:
+    """How the probe reaches the healer and what it allows."""
+
+    patient: str  # the service's patient name
+    healer: str  # host:port of the healer
+    #: Mutual TLS (client_tls); None means plaintext, which the healer accepts only on loopback.
+    credentials: grpc.ChannelCredentials | None = None
+    #: The name in the healer's certificate, when ``healer`` is an IP address.
+    server_name: str | None = None
+    #: Public key files of the healer to pin; without them no treatment runs.
+    healer_keys: Iterable[str | Path] = ()
+    #: Ed25519 is refused unless listed here; the default is ML-DSA-87 and ECDSA P-384.
+    allowed_algorithms: tuple[str, ...] = _admission.DEFAULT_ALLOWED
+    kill_switch: bool = False  # start with treatments refused
+    max_treatments_per_minute: int = 6
+    remedy_timeout: float = 10.0  # seconds, for one remedy
+    # Link tuning.
+    flush_every: float = 0.5
+    max_buffer: int = 1000
+    max_pending: int = 64
+    min_backoff: float = 0.5
+    max_backoff: float = 30.0
+
+
+@dataclass(frozen=True)
+class Status:
+    """The link's state: disconnected, connecting or ready."""
+
+    state: str
+    session: str
+    buffered: int
+    pending: int  # batches waiting for an acknowledgement
+
+
+class Probe:
+    """One service's connection to heals."""
+
+    def __init__(self, config: Config) -> None:
+        if not config.patient or not config.healer:
+            msg = "heals: Config.patient and Config.healer are required"
+            raise HealsError(msg)
+        self._cfg = config
+        try:
+            self._keys = _admission.read_pinned(config.healer_keys)
+        except ValueError as err:
+            msg = f"heals: healer keys: {err}"
+            raise HealsError(msg) from err
+        self._lock = threading.Lock()
+        self._remedies: dict[str, Remedy] = {}
+        self._started = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._executor: Executor | None = None
+        self._link = Link(
+            addr=config.healer,
+            patient=config.patient,
+            probe_kind="sdk-py",
+            probe_version=VERSION,
+            credentials=config.credentials,
+            server_name=config.server_name,
+            remedies=self._descriptors,
+            treat=self._treat,
+            max_buffer=config.max_buffer,
+            flush_every=config.flush_every,
+            min_backoff=config.min_backoff,
+            max_backoff=config.max_backoff,
+            max_pending=config.max_pending,
+        )
+
+    def remedy(self, remedy: Remedy) -> None:
+        """Registers a remedy the healer may ask for. Register them all before
+        start(): the list goes to the healer in Hello."""
+        try:
+            remedy.check()
+        except ValueError as err:
+            raise HealsError(str(err)) from err
+        with self._lock:
+            if self._started:
+                msg = "heals: register remedies before start()"
+                raise HealsError(msg)
+            if remedy.name in self._remedies:
+                msg = f"heals: remedy {remedy.name!r} registered twice"
+                raise HealsError(msg)
+            self._remedies[remedy.name] = remedy
+
+    def start(self) -> None:
+        """Connects to the healer in a background thread and keeps reconnecting
+        until stop(). Signals reported before the link is up are buffered."""
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+            self._executor = Executor(
+                patient=self._cfg.patient,
+                keys=self._keys,
+                remedies=dict(self._remedies),
+                kill_switch=self._cfg.kill_switch,
+                per_minute=self._cfg.max_treatments_per_minute,
+                timeout=self._cfg.remedy_timeout,
+                allowed=self._cfg.allowed_algorithms,
+            )
+            self._thread = threading.Thread(
+                target=self._link.run, args=(self._stop,), daemon=True, name="heals-link"
+            )
+            self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Closes the link."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def set_kill_switch(self, on: bool) -> None:
+        """With it on, no treatment from the healer runs here, whatever its signature."""
+        with self._lock:
+            self._cfg.kill_switch = on
+            if self._executor is not None:
+                self._executor.set_kill_switch(on)
+
+    def status(self) -> Status:
+        s = self._link.stats()
+        return Status(state=s.status, session=s.session, buffered=s.buffered, pending=s.pending)
+
+    def signal(
+        self,
+        kind: str,
+        source: str,
+        subject: str = "",
+        severity: str = "error",
+        data: Mapping[str, Any] | None = None,
+        *,
+        at: datetime | None = None,
+    ) -> None:
+        """Reports something that went wrong. Repeats with the same kind,
+        source and subject become one incident."""
+        self.report(
+            Signal(
+                kind=kind,
+                source=source,
+                subject=subject,
+                severity=severity,
+                data=dict(data or {}),
+                at=at,
+            )
+        )
+
+    def crash(self, source: str, subject: str = "", error: BaseException | None = None) -> None:
+        """Reports a crash of source about subject, with the error's text as the
+        reason (cut to 200 characters)."""
+        reason = "" if error is None else f"{type(error).__name__}: {error}"[:200]
+        self.signal("crash", source, subject, "error", {"reason": reason})
+
+    def report(self, signal: Signal) -> None:
+        """Reports a Signal."""
+        self._link.enqueue(self._wire(signal))
+
+    def _wire(self, s: Signal) -> pb.Signal:
+        if not s.kind or not s.source:
+            msg = "heals: a signal needs a kind and a source"
+            raise HealsError(msg)
+        if s.severity not in _SEVERITIES:
+            msg = f"heals: unknown severity {s.severity!r}"
+            raise HealsError(msg)
+        data = Struct()
+        try:
+            data.update(dict(s.data))
+        except (TypeError, ValueError) as err:
+            msg = f"heals: signal data must be JSON-like: {err}"
+            raise HealsError(msg) from err
+        at = Timestamp()
+        at.FromDatetime(s.at or datetime.now(UTC))
+        return pb.Signal(
+            id=secrets.token_hex(16),
+            source=s.source,
+            type="heals.signal." + s.kind,
+            subject=s.subject,
+            time=at,
+            data=data,
+            patient=self._cfg.patient,
+            severity=cast("pb.Severity", pb.Severity.Value("SEVERITY_" + s.severity.upper())),
+            fingerprint=fingerprint(self._cfg.patient, s.kind, s.source, s.subject),
+        )
+
+    def _descriptors(self) -> list[pb.RemedyDescriptor]:
+        with self._lock:
+            return [self._remedies[n].descriptor() for n in sorted(self._remedies)]
+
+    def _treat(self, envelope: pb.SignedEnvelope) -> pb.TreatmentResult:
+        executor = self._executor
+        if executor is None:  # pragma: no cover - start() sets it before the link runs
+            return pb.TreatmentResult(
+                outcome=pb.OUTCOME_REJECTED, reject_reason=pb.REJECT_REASON_UNKNOWN_REMEDY
+            )
+        return executor.handle(envelope)
+
+
+def client_tls(cert_file: str | Path, key_file: str | Path, ca_file: str | Path) -> Any:
+    """Mutual TLS credentials: this probe's certificate and key, and the CA
+    that pins the healer. gRPC negotiates TLS 1.3 with the heals healer, which
+    accepts nothing older; the key exchange is what gRPC's TLS library offers
+    that the healer accepts (P-384)."""
+    return grpc.ssl_channel_credentials(
+        root_certificates=Path(ca_file).read_bytes(),
+        private_key=Path(key_file).read_bytes(),
+        certificate_chain=Path(cert_file).read_bytes(),
+    )

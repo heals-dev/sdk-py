@@ -1,0 +1,73 @@
+[project]
+name = "heals"
+version = "0.1.0"
+description = "The heals probe for Python services: register remedies, report what goes wrong, and run signed treatments from the heals healer."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+  "grpcio>=1.86.0",
+  "protobuf>=7.37.0",
+  "cryptography>=51.0.1",
+]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://heals.dev"
+Source = "https://github.com/heals-dev/sdk-py"
+
+[dependency-groups]
+dev = [
+  "grpcio-tools==1.86.0",
+  "pytest>=8",
+  "pytest-cov>=6",
+  "ruff>=0.14",
+  "mypy>=1.18",
+  "pip-audit>=2.10",
+  "types-protobuf>=7.35.1.20261122",
+]
+
+[build-system]
+requires = ["uv_build>=0.10.4,<0.11"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = ["src/heals/_pb"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "C4", "SIM", "RUF", "PL", "N", "PT", "RET", "TRY", "ANN"]
+ignore = ["PLR0913", "PLR2004", "TRY003", "PLR0911", "ANN401"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "ANN", "PLR", "S105", "S106", "BLE001", "TRY"]
+"examples/**" = ["S104", "T201", "BLE001"]
+
+[tool.mypy]
+strict = true
+python_version = "3.13"
+files = ["src/heals"]
+
+[[tool.mypy.overrides]]
+module = ["heals._pb.*"]
+ignore_errors = true
+
+[[tool.mypy.overrides]]
+module = ["grpc", "grpc.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.coverage.run]
+source = ["heals"]
+omit = ["*/heals/_pb/*"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90
+show_missing = true
