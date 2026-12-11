@@ -6,7 +6,9 @@ sync remedy can't be: Python can't stop a running thread, so one that
 overruns is reported FAILED "deadline exceeded" and keeps its thread until it
 returns. At most ``max_overrunning`` such threads are left behind; while that
 many are still running, further remedies fail without starting. Prefer async
-remedies for anything that might hang.
+remedies for anything that might hang. A remedy's ``validate`` runs the same
+way, within the deadline. The kill switch has no lock to wait for, so it can
+be set while a step runs. An undo is used up when its rollback starts.
 """
 
 from __future__ import annotations
@@ -61,7 +63,11 @@ class Executor:
         self._patient = patient
         self._keys = keys
         self._remedies = remedies
-        self._kill = kill_switch
+        # The kill switch has no lock of its own to wait for: it can be set
+        # while a step validates or runs (which holds _lock).
+        self._kill = threading.Event()
+        if kill_switch:
+            self._kill.set()
         self._per_minute = per_minute if per_minute > 0 else 6
         self._timeout = timeout if timeout > 0 else 10.0
         self._allowed = allowed
@@ -78,8 +84,10 @@ class Executor:
         self._run_lock = threading.Lock()
 
     def set_kill_switch(self, on: bool) -> None:
-        with self._lock:
-            self._kill = on
+        if on:
+            self._kill.set()
+        else:
+            self._kill.clear()
 
     def handle(self, envelope: pb.SignedEnvelope) -> pb.TreatmentResult:
         """Admits and runs one step; always answers with a result."""
@@ -100,7 +108,7 @@ class Executor:
                     now=now,
                     seen_nonce=lambda n: n in self._nonces,
                     registered=lambda name: name in self._remedies,
-                    kill_switch=self._kill,
+                    kill_switch=self._kill.is_set(),
                     within_limits=lambda _s: len(self._recent) < self._per_minute,
                     validate=validate,
                     allowed_algorithms=self._allowed,
@@ -127,7 +135,12 @@ class Executor:
         remedy = self._remedies[step.remedy]
         if step.action == pb.ACTION_APPLY:
             if remedy.validate is not None:
-                self._call(remedy.validate, params, self._timeout)
+                # Within the deadline, in a thread of its own like the remedy:
+                # a hung validate fails the step instead of holding the probe.
+                check = remedy.validate
+                err, _ = self._deadline(lambda left: self._call(check, params, left))
+                if err is not None:
+                    raise ValueError(err)
             return
         if step.action == pb.ACTION_ROLLBACK:
             undo = self._undo.get(step.undo_ref)
@@ -149,11 +162,12 @@ class Executor:
                 result.outcome, result.detail = pb.OUTCOME_FAILED, "forward_only"
             else:
                 rollback = remedy.rollback
-                undo_value = self._undo[ref].undo
+                # The undo is used up when its rollback starts, whatever the
+                # outcome: one that fails or overruns can't run a second time.
+                undo_value = self._undo.pop(ref).undo
                 err, _ = self._deadline(lambda left: self._call(rollback, undo_value, left))
                 if err is None:
                     result.outcome = pb.OUTCOME_ROLLED_BACK
-                    del self._undo[ref]
                 else:
                     result.outcome, result.detail = pb.OUTCOME_FAILED, err
         else:

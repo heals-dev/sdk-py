@@ -555,3 +555,78 @@ def test_a_step_without_issued_at_is_expired(signer) -> None:
     step = signer.step()
     step.ClearField("issued_at")
     assert ex.handle(signer.envelope(step)).reject_reason == pb.REJECT_REASON_EXPIRED
+
+
+def test_an_undo_is_used_up_when_its_rollback_starts(signer) -> None:
+    release = threading.Event()
+    calls: list[Any] = []
+
+    def slow_rollback(undo: Any) -> None:
+        calls.append(undo)
+        release.wait(5)
+
+    remedies = {
+        "bump": heals.Remedy(
+            name="bump", description="d", apply=lambda _p: "before", rollback=slow_rollback
+        )
+    }
+    ex = Executor(
+        patient="payments",
+        keys=adm.read_pinned([signer.path]),
+        remedies=remedies,
+        timeout=0.1,
+        per_minute=50,
+    )
+    applied = ex.handle(signer.sign(remedy="bump"))
+    assert applied.outcome == pb.OUTCOME_APPLIED
+    undo = signer.sign(remedy="bump", action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
+    first = ex.handle(undo)
+    assert (first.outcome, first.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
+    again = signer.sign(remedy="bump", action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
+    second = ex.handle(again)
+    assert second.outcome == pb.OUTCOME_REJECTED
+    assert second.reject_reason == adm.Reason.INVALID_PARAMS.wire()
+    release.set()
+    wait_until(lambda: ex._running == 0)
+    assert calls == ["before"]
+
+
+def test_a_hung_validate_fails_the_step_and_never_blocks_the_kill_switch(signer) -> None:
+    release = threading.Event()
+    entered = threading.Event()
+
+    def hung_validate(_p: heals.Params) -> None:
+        entered.set()
+        release.wait(5)
+
+    remedies = {
+        "bump": heals.Remedy(
+            name="bump",
+            description="d",
+            apply=lambda _p: None,
+            rollback=lambda _u: None,
+            validate=hung_validate,
+        )
+    }
+    ex = Executor(
+        patient="payments",
+        keys=adm.read_pinned([signer.path]),
+        remedies=remedies,
+        timeout=0.3,
+        per_minute=50,
+    )
+    box: dict[str, Any] = {}
+    worker = threading.Thread(target=lambda: box.update(r=ex.handle(signer.sign(remedy="bump"))))
+    worker.start()
+    assert entered.wait(2)
+    t0 = time.monotonic()
+    ex.set_kill_switch(True)
+    assert time.monotonic() - t0 < 0.1, "the kill switch waited for a running validate"
+    worker.join(2)
+    assert not worker.is_alive()
+    assert box["r"].outcome == pb.OUTCOME_REJECTED
+    assert box["r"].reject_reason == adm.Reason.INVALID_PARAMS.wire()
+    killed = ex.handle(signer.sign(remedy="bump"))
+    assert killed.reject_reason == adm.Reason.KILL_SWITCH.wire()
+    release.set()
+    wait_until(lambda: ex._running == 0)

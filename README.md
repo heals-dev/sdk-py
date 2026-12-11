@@ -78,16 +78,19 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   future, valid for more than 300 s, or issued before this probe started is
   expired too, so a captured step can't be replayed after a restart), not
   replayed, a registered remedy, the
-  kill switch off (`probe.set_kill_switch`), within the rate limit (6 a minute),
-  and the remedy's own `validate`.
+  kill switch off (`probe.set_kill_switch`, which never waits for a running
+  step), within the rate limit (6 a minute), and the remedy's own `validate`,
+  which runs within the same deadline as the remedy.
 - **Treatments in flight are bounded** (`max_treatments_in_flight`, 4 by
   default); a request beyond that is answered REJECTED `rate_limited` at once.
   Steps run one at a time.
 - **A remedy runs with a deadline** (10 s by default) in a thread of its own. A
   remedy that raises or overruns is reported to the healer as failed; it never
   takes the service down. A remedy is never started once its deadline has
-  passed, and a coroutine remedy is cancelled at its deadline. Undo data stays here; the healer only holds an opaque
-  reference, which works once.
+  passed, and a coroutine remedy is cancelled at its deadline. Undo data
+  stays here; the healer only holds an opaque reference, which is used up
+  when its rollback starts, so even a rollback that fails or overruns never
+  runs twice.
 - **Params arrive as JSON:** string keys, strings, booleans, numbers as `float`.
 - Remedies may be plain functions or coroutine functions. Prefer coroutines
   for anything that might hang: they can be cancelled, threads can't.
