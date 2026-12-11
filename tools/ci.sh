@@ -3,6 +3,8 @@
 # 90% coverage floor, and known vulnerabilities in every installed package.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Dependencies: uv.lock matches pyproject.toml, and installs exactly what it pins.
+uv lock --check
 uv sync --locked --all-groups
 uv run ruff format --check .
 uv run ruff check .

@@ -7,21 +7,25 @@ signed by the healer, checked here first.
 ```python
 import heals
 
-probe = heals.Probe(heals.Config(
-    patient="payments",
-    healer="healer.internal:7443",
-    credentials=heals.client_tls("probe.crt", "probe.key", "ca.crt"),
-    healer_keys=["/etc/heals/healer.pub.json"],
-))
+probe = heals.Probe(
+    heals.Config(
+        patient="payments",
+        healer="healer.internal:7443",
+        credentials=heals.client_tls("probe.crt", "probe.key", "ca.crt"),
+        healer_keys=["/etc/heals/healer.pub.json"],
+    )
+)
 
-probe.remedy(heals.Remedy(
-    name="quarantine_message",
-    level=2,
-    reversibility=heals.Reversibility.REVERSIBLE,
-    description="Move the payment at the head of the queue to the dead-letter list.",
-    apply=lambda params: queue.quarantine_head(),
-    rollback=lambda message: queue.restore(message),
-))
+probe.remedy(
+    heals.Remedy(
+        name="quarantine_message",
+        level=2,
+        reversibility=heals.Reversibility.REVERSIBLE,
+        description="Move the payment at the head of the queue to the dead-letter list.",
+        apply=lambda params: queue.quarantine_head(),
+        rollback=lambda message: queue.restore(message),
+    )
+)
 
 probe.start()
 
