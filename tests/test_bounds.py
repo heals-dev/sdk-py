@@ -5,6 +5,7 @@ the kill switch read again before a remedy runs."""
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from typing import Any
 
@@ -165,12 +166,100 @@ def test_the_kill_switch_is_read_again_before_the_remedy_runs(signer) -> None:
     assert not ran
 
 
+def test_a_queued_step_whose_session_ended_does_not_run(signer) -> None:
+    """A step waiting for the executor when its session ends is refused, never
+    run: its result and undo_ref could no longer reach the healer."""
+    release = threading.Event()
+    ran: list[int] = []
+    hold = heals.Remedy(
+        name="hold",
+        description="Holds the executor until released.",
+        apply=lambda _p: release.wait(5),
+        reversibility=heals.Reversibility.FORWARD_ONLY,
+    )
+    bump = heals.Remedy(
+        name="bump",
+        description="Counts its runs.",
+        apply=lambda _p: ran.append(1),
+        reversibility=heals.Reversibility.FORWARD_ONLY,
+    )
+    keys = adm.read_pinned([signer.path])
+    ex = Executor(patient="payments", keys=keys, remedies={"hold": hold, "bump": bump})
+    session_live = threading.Event()
+    session_live.set()
+
+    held = threading.Thread(
+        target=ex.handle, args=(signer.sign(remedy="hold"), "s-1", session_live.is_set)
+    )
+    held.start()
+    time.sleep(0.05)  # "hold" holds the executor
+    queued: list[pb.TreatmentResult] = []
+    waiting = threading.Thread(
+        target=lambda: queued.append(
+            ex.handle(signer.sign(remedy="bump"), "s-1", session_live.is_set)
+        )
+    )
+    waiting.start()
+    time.sleep(0.05)  # "bump" waits for the executor
+
+    session_live.clear()
+    release.set()
+    held.join(5)
+    waiting.join(5)
+    assert queued[0].reject_reason == pb.REJECT_REASON_REPLAY
+    assert not ran
+
+
+def test_a_treatment_learns_when_its_session_ends() -> None:
+    """The link tells a treatment whether its session's stream is still served."""
+    started, after = threading.Event(), threading.Event()
+    seen: list[bool] = []
+
+    def treat(_envelope: pb.SignedEnvelope, _session: str, live: Any) -> pb.TreatmentResult:
+        seen.append(live())
+        started.set()
+        after.wait(5)
+        seen.append(live())
+        return pb.TreatmentResult(outcome=pb.OUTCOME_APPLIED)
+
+    link = Link(
+        addr="127.0.0.1:1", patient="p", probe_kind="python", probe_version="0", treat=treat
+    )
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+
+    class Call:
+        sent = False
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            if not self.sent:
+                self.sent = True
+                return request
+            for _ in range(500):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            return None
+
+        async def send_message(self, _msg: pb.ProbeMessage) -> None:
+            return None
+
+    async def run() -> None:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+        welcome = pb.Welcome(session_id="s-1", heartbeat_seconds=60)
+        await link._serve(Call(), welcome, out)  # type: ignore[arg-type]
+
+    asyncio.run(run())
+    after.set()
+    wait_until(lambda: len(seen) == 2)
+    assert seen == [True, False]
+
+
 def test_a_session_cancelled_before_a_treatment_starts_frees_its_slot() -> None:
     """The session ends (its tasks are cancelled) in the same loop step in
     which a treatment arrived: the slot must still come back."""
     treated: list[str] = []
 
-    def treat(_envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
+    def treat(_envelope: pb.SignedEnvelope, session: str, _live: object) -> pb.TreatmentResult:
         treated.append(session)
         return pb.TreatmentResult(outcome=pb.OUTCOME_APPLIED)
 

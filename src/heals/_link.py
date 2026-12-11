@@ -111,7 +111,8 @@ class Link:
         tls: ssl.SSLContext | None = None,
         server_name: str | None = None,
         remedies: Callable[[], Sequence[pb.RemedyDescriptor]] = list,
-        treat: Callable[[pb.SignedEnvelope, str], pb.TreatmentResult] | None = None,
+        treat: Callable[[pb.SignedEnvelope, str, Callable[[], bool]], pb.TreatmentResult]
+        | None = None,
         max_buffer: int = 1000,
         flush_every: float = 0.5,
         min_backoff: float = 0.5,
@@ -148,6 +149,9 @@ class Link:
         self._pending: dict[int, pb.SignalBatch] = {}
         self._resend: set[int] = set()
         self._in_flight = 0
+        # Sessions whose stream is being served: a treatment is told whether
+        # its session still is, so one queued past its end is never run.
+        self._live: set[str] = set()
 
     def enqueue(self, signal: pb.Signal) -> None:
         """Buffers a signal, dropping the oldest when the buffer is full. A
@@ -271,6 +275,8 @@ class Link:
     ) -> None:
         """Until the stream ends: one sender, one reader, one clock."""
         treatments: set[asyncio.Task[None]] = set()
+        with self._lock:
+            self._live.add(welcome.session_id)
         tasks = [
             asyncio.create_task(self._send(call, out)),
             asyncio.create_task(self._read(call, out, treatments, welcome.session_id)),
@@ -282,6 +288,8 @@ class Link:
                 if err := task.exception():
                     raise err
         finally:
+            with self._lock:
+                self._live.discard(welcome.session_id)
             for task in (*tasks, *treatments):
                 task.cancel()
             await asyncio.gather(*tasks, *treatments, return_exceptions=True)
@@ -381,7 +389,13 @@ class Link:
             return pb.TreatmentResult(
                 outcome=pb.OUTCOME_REJECTED, reject_reason=pb.REJECT_REASON_UNKNOWN_REMEDY
             )
-        return self._treat(envelope, session)
+        return self._treat(envelope, session, lambda: self._is_live(session))
+
+    def _is_live(self, session: str) -> bool:
+        """Whether `session`'s stream is still served, so a result can reach
+        the healer."""
+        with self._lock:
+            return session in self._live
 
     async def _flush(self, out: asyncio.Queue[pb.ProbeMessage], max_batch: int) -> None:
         while True:

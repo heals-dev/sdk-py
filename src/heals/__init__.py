@@ -36,7 +36,7 @@ from __future__ import annotations
 import secrets
 import ssl
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -284,13 +284,15 @@ class Probe:
         with self._lock:
             return [self._remedies[n].descriptor() for n in sorted(self._remedies)]
 
-    def _treat(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
+    def _treat(
+        self, envelope: pb.SignedEnvelope, session: str, live: Callable[[], bool]
+    ) -> pb.TreatmentResult:
         executor = self._executor
         if executor is None:  # pragma: no cover - start() sets it before the link runs
             return pb.TreatmentResult(
                 outcome=pb.OUTCOME_REJECTED, reject_reason=pb.REJECT_REASON_UNKNOWN_REMEDY
             )
-        return executor.handle(envelope, session)
+        return executor.handle(envelope, session, live)
 
 
 def client_tls(

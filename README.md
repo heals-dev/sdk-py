@@ -91,7 +91,8 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   future, valid for more than 300 s, or issued before this probe started is
   expired too), issued for this link's session and not replayed (every step
   names the session it was issued for; a restart or reconnect starts a new
-  one, so a captured step can't run again), a registered remedy, the
+  one, so a captured step can't run again, and a step still queued when its
+  session ends is refused, never run), a registered remedy, the
   kill switch off (`probe.set_kill_switch`, which never waits for a running
   step, and is read again right before the remedy runs), within the rate limit (6 a minute), and the remedy's own `validate`,
   which runs within the same deadline as the remedy.

@@ -106,11 +106,24 @@ class Executor:
         else:
             self._kill.clear()
 
-    def handle(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
+    def handle(
+        self,
+        envelope: pb.SignedEnvelope,
+        session: str,
+        live: Callable[[], bool] = lambda: True,
+    ) -> pb.TreatmentResult:
         """Admits and runs one step that arrived on the link session `session`
         (Welcome's; a step issued for any other session is a replay). Always
-        answers with a result."""
+        answers with a result.
+
+        `live` says whether that session still is: a step still queued (waiting
+        for another step to finish) when its session ends is refused as a
+        replay, without running, since its result and undo_ref could no longer
+        reach the healer."""
         with self._lock:
+            if not live():
+                log.warning("heals: treatment refused: its session ended")
+                return rejected(envelope, None, adm.Reason.REPLAY)
             now = self._now()
             self._prune(now)
             params: dict[str, Any] = {}
@@ -145,6 +158,10 @@ class Executor:
             if self._kill.is_set():
                 log.warning("heals: treatment refused: %s", adm.Reason.KILL_SWITCH)
                 return rejected(envelope, step, adm.Reason.KILL_SWITCH)
+            # So may the session have ended.
+            if not live():
+                log.warning("heals: treatment refused: its session ended")
+                return rejected(envelope, step, adm.Reason.REPLAY)
             result = self._run(step, params)
             log.info(
                 "heals: treatment %s step %d %s %s: %s",
