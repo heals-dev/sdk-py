@@ -297,7 +297,11 @@ class Link:
                     busy = rejected(envelope, None, adm.Reason.RATE_LIMITED)
                     await out.put(pb.ProbeMessage(treatment_result=busy))
                     continue
-                task = asyncio.create_task(self._treatment(envelope, session, out))
+                # The worker thread starts here, not in the task: a task
+                # cancelled before its first step never runs its body, and
+                # the thread is what frees the in-flight slot.
+                done = self._start_treatment(envelope, session)
+                task = asyncio.create_task(self._reply(done, out))
                 treatments.add(task)
                 task.add_done_callback(treatments.discard)
 
@@ -327,12 +331,13 @@ class Link:
             self._in_flight += 1
             return True
 
-    async def _treatment(
-        self, envelope: pb.SignedEnvelope, session: str, out: asyncio.Queue[pb.ProbeMessage]
-    ) -> None:
-        """Runs one treatment, which arrived on `session` (Welcome's), in its
-        own thread, which holds its in-flight slot until it returns (a
-        cancelled session does not free it)."""
+    def _start_treatment(
+        self, envelope: pb.SignedEnvelope, session: str
+    ) -> asyncio.Future[pb.TreatmentResult]:
+        """Starts one treatment, which arrived on `session` (Welcome's), in a
+        thread of its own, which holds its in-flight slot until it returns
+        (a cancelled session does not free it, and can't leak it either: the
+        thread is started before anything can be cancelled)."""
         loop = asyncio.get_running_loop()
         done: asyncio.Future[pb.TreatmentResult] = loop.create_future()
 
@@ -349,6 +354,12 @@ class Link:
                 loop.call_soon_threadsafe(_settle, done, result)
 
         threading.Thread(target=work, daemon=True, name="heals-treatment").start()
+        return done
+
+    @staticmethod
+    async def _reply(
+        done: asyncio.Future[pb.TreatmentResult], out: asyncio.Queue[pb.ProbeMessage]
+    ) -> None:
         await out.put(pb.ProbeMessage(treatment_result=await done))
 
     def _treat_one(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:

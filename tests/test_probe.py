@@ -334,6 +334,42 @@ def test_forward_only_and_async_remedies(signer) -> None:
     assert wrong.reject_reason == pb.REJECT_REASON_INVALID_PARAMS
 
 
+def test_undo_values_are_bounded_by_count_and_age(signer) -> None:
+    _, tally, remedies = executor_for(signer)
+    clock = [datetime.now(UTC)]
+    ex = Executor(
+        patient="payments",
+        keys=adm.read_pinned([signer.path]),
+        remedies=remedies,
+        per_minute=50,
+        timeout=0.3,
+        now=lambda: clock[0],
+        max_undo=2,
+    )
+
+    def sign(**kw: Any) -> pb.SignedEnvelope:
+        return signer.sign(issued=clock[0], expires=clock[0] + timedelta(seconds=60), **kw)
+
+    def rollback(ref: str) -> pb.TreatmentResult:
+        return ex.handle(sign(action=pb.ACTION_ROLLBACK, undo_ref=ref), "s-1")
+
+    refs = [ex.handle(sign(), "s-1").undo_ref for _ in range(3)]
+    assert len(ex._undo) == 2
+    # The oldest was forgotten: its rollback is refused, nothing runs.
+    oldest = rollback(refs[0])
+    assert (oldest.outcome, oldest.reject_reason) == (
+        pb.OUTCOME_REJECTED,
+        pb.REJECT_REASON_INVALID_PARAMS,
+    )
+    assert rollback(refs[2]).outcome == pb.OUTCOME_ROLLED_BACK
+
+    # Past UNDO_TTL the rest is forgotten too.
+    clock[0] += heals_treat.UNDO_TTL
+    assert rollback(refs[1]).reject_reason == pb.REJECT_REASON_INVALID_PARAMS
+    assert ex._undo == {}
+    assert tally.count == 3 - 1
+
+
 # ---- Misuse is caught early -------------------------------------------------
 
 

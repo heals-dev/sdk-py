@@ -9,6 +9,10 @@ many are still running, further remedies fail without starting. Prefer async
 remedies for anything that might hang. A remedy's ``validate`` runs the same
 way, within the deadline. The kill switch has no lock to wait for, so it can
 be set while a step runs. An undo is used up when its rollback starts.
+
+Undo values are bounded: at most ``MAX_UNDO`` are kept, each for at most
+``UNDO_TTL``. Past either bound the oldest is forgotten, and a rollback of a
+forgotten ref is refused (``invalid_params``, as for any unknown undo_ref).
 """
 
 from __future__ import annotations
@@ -33,11 +37,18 @@ from ._types import Params, Remedy, Reversibility
 
 log = logging.getLogger("heals")
 
+#: The most undo values kept; the oldest is forgotten first.
+MAX_UNDO = 1000
+#: How long an undo value is kept. The healer rolls back within its settle
+#: window, minutes after the apply.
+UNDO_TTL = timedelta(hours=24)
+
 
 @dataclass
 class _Undo:
     remedy: str
     undo: Any
+    at: datetime
 
 
 class Executor:
@@ -59,6 +70,8 @@ class Executor:
         allowed: tuple[str, ...] = adm.DEFAULT_ALLOWED,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         max_overrunning: int = 4,
+        max_undo: int = MAX_UNDO,
+        undo_ttl: timedelta = UNDO_TTL,
     ) -> None:
         self._patient = patient
         self._keys = keys
@@ -78,7 +91,10 @@ class Executor:
         # empty store) can't readmit a step that already ran.
         self._started = now()
         self._recent: list[datetime] = []
+        # Oldest first (insertion order), bounded by count and age.
         self._undo: dict[str, _Undo] = {}
+        self._max_undo = max_undo if max_undo > 0 else MAX_UNDO
+        self._undo_ttl = undo_ttl if undo_ttl > timedelta(0) else UNDO_TTL
         self._max_overrunning = max_overrunning if max_overrunning > 0 else 4
         self._running = 0  # remedy threads alive, under _run_lock
         self._run_lock = threading.Lock()
@@ -182,7 +198,9 @@ class Executor:
             err, undo = self._deadline(lambda left: self._call(remedy.apply, params, left))
             if err is None:
                 ref = secrets.token_hex(16)
-                self._undo[ref] = _Undo(remedy=step.remedy, undo=undo)
+                while len(self._undo) >= self._max_undo:
+                    del self._undo[next(iter(self._undo))]
+                self._undo[ref] = _Undo(remedy=step.remedy, undo=undo, at=self._now())
                 result.outcome, result.undo_ref = pb.OUTCOME_APPLIED, ref
             else:
                 result.outcome, result.detail = pb.OUTCOME_FAILED, err
@@ -235,6 +253,7 @@ class Executor:
     def _prune(self, now: datetime) -> None:
         self._nonces = {n: until for n, until in self._nonces.items() if until >= now}
         self._recent = [t for t in self._recent if now - t < timedelta(minutes=1)]
+        self._undo = {r: u for r, u in self._undo.items() if now - u.at < self._undo_ttl}
 
 
 async def _within(value: Any, left: float) -> Any:

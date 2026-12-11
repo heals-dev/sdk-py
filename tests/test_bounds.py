@@ -161,3 +161,45 @@ def test_the_kill_switch_is_read_again_before_the_remedy_runs(signer) -> None:
     result = ex.handle(signer.sign(), "s-1")
     assert result.reject_reason == pb.REJECT_REASON_KILL_SWITCH
     assert not ran
+
+
+def test_a_session_cancelled_before_a_treatment_starts_frees_its_slot() -> None:
+    """The session ends (its tasks are cancelled) in the same loop step in
+    which a treatment arrived: the slot must still come back."""
+    treated: list[str] = []
+
+    def treat(_envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
+        treated.append(session)
+        return pb.TreatmentResult(outcome=pb.OUTCOME_APPLIED)
+
+    link = Link(
+        addr="127.0.0.1:1",
+        patient="p",
+        probe_kind="python",
+        probe_version="0",
+        treat=treat,
+        max_in_flight=1,
+    )
+    treatments: set[asyncio.Task[None]] = set()
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+
+    class Call:
+        sent = False
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            if not self.sent:
+                self.sent = True
+                return request
+            # Cancelled before the treatment task has run a single step.
+            for task in treatments:
+                task.cancel()
+            return None
+
+    async def run() -> None:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+        await link._read(Call(), out, treatments, "s-1")  # type: ignore[arg-type]
+        await asyncio.gather(*treatments, return_exceptions=True)
+
+    asyncio.run(run())
+    wait_until(lambda: link.stats().treating == 0)
+    assert treated == ["s-1"]

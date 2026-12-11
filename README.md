@@ -99,7 +99,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   passed, and a coroutine remedy is cancelled at its deadline. Undo data
   stays here; the healer only holds an opaque reference, which is used up
   when its rollback starts, so even a rollback that fails or overruns never
-  runs twice.
+  runs twice. At most 1000 undo values are kept, each for at most 24 hours;
+  past either bound the oldest is forgotten, and a rollback of a forgotten
+  reference is refused (`invalid_params`).
 - **Params arrive as JSON:** string keys, strings, booleans, numbers as `float`.
 - Remedies may be plain functions or coroutine functions. Prefer coroutines
   for anything that might hang: they can be cancelled, threads can't.
