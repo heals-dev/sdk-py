@@ -1,0 +1,163 @@
+"""The link's bounds: the session belongs to the connection, deadlines,
+the receive limit, plaintext name resolution, batch sizes, clean text and
+the kill switch read again before a remedy runs."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+from conftest import wait_until
+
+import heals
+from heals import _admission as adm
+from heals import _link, _tls
+from heals._link import Link, own_session
+from heals._pb import probe_pb2 as pb
+from heals._treat import Executor
+
+
+@pytest.fixture
+def started():
+    probes: list[heals.Probe] = []
+
+    def start(p: heals.Probe) -> heals.Probe:
+        p.start()
+        probes.append(p)
+        return p
+
+    yield start
+    for p in probes:
+        p.stop()
+
+
+def hellos(healer: Any, n: int, timeout: float = 15.0) -> list[pb.Hello]:
+    return [healer.next("hello", timeout).hello for _ in range(n)]
+
+
+def test_a_session_id_belongs_to_the_connection_whose_nonce_it_starts_with() -> None:
+    nonce = bytes(range(16))
+    assert own_session(nonce.hex() + ".abc", nonce)
+    assert not own_session(nonce.hex() + "abc", nonce)
+    assert not own_session(bytes(16).hex() + ".abc", nonce)
+    assert not own_session("s-1", nonce)
+    assert not own_session(nonce.hex() + ".abc", nonce[:8])
+
+
+def test_a_welcome_for_another_connection_is_dropped(serve, started) -> None:
+    s = serve("foreign")
+    p = heals.Probe(heals.Config(patient="payments", healer=s.addr, min_backoff=0.02))
+    started(p)
+    first, second = hellos(s.healer, 2)
+    wait_until(lambda: p.status().state != "ready")
+    assert len(first.probe_nonce) == 16
+    assert first.probe_nonce != second.probe_nonce
+    assert p.status().state != "ready"
+
+
+def test_no_welcome_in_time_reconnects(serve, started, monkeypatch) -> None:
+    monkeypatch.setattr(_link, "WELCOME_TIMEOUT", 0.2)
+    s = serve("mute")
+    p = heals.Probe(heals.Config(patient="payments", healer=s.addr, min_backoff=0.02))
+    started(p)
+    hellos(s.healer, 2, timeout=5)
+
+
+def test_a_message_over_the_receive_limit_ends_the_session(serve, started) -> None:
+    s = serve("huge")
+    p = heals.Probe(heals.Config(patient="payments", healer=s.addr, min_backoff=0.02))
+    started(p)
+    hellos(s.healer, 2)
+
+
+def test_plaintext_only_to_loopback_after_resolving(monkeypatch) -> None:
+    def to(*ips: str):
+        return lambda _host: list(ips)
+
+    assert _tls.plaintext_target("127.0.0.2", to("10.0.0.1")) == "127.0.0.2"
+    assert _tls.plaintext_target("::1") == "::1"
+    assert _tls.plaintext_target("healer.test", to("127.0.0.1")) == "127.0.0.1"
+    assert _tls.plaintext_target("healer.test", to("::1")) == "::1"
+    assert _tls.plaintext_target("10.0.0.1") is None
+    assert _tls.plaintext_target("localhost", to("10.0.0.1")) is None
+    assert _tls.plaintext_target("healer.test", to("127.0.0.1", "10.0.0.1")) is None
+    assert _tls.plaintext_target("healer.test", to()) is None
+    assert _tls.plaintext_target("healer.test", to("not an ip")) is None
+
+    monkeypatch.setattr(_tls, "_resolve", to("10.0.0.1"))
+    with pytest.raises(heals.HealsError, match="plaintext"):
+        heals.Probe(heals.Config(patient="payments", healer="localhost:7443"))
+    monkeypatch.setattr(_tls, "_resolve", to("::1"))
+    p = heals.Probe(heals.Config(patient="payments", healer="localhost:7443"))
+    assert p._link.addr == "[::1]:7443"
+
+
+def test_batches_are_bounded_in_bytes() -> None:
+    link = Link(addr="127.0.0.1:1", patient="p", probe_kind="sdk-py", probe_version="0")
+    link.enqueue(pb.Signal(id="big", source="a" * (_link.MAX_SIGNAL_BYTES + 1)))
+    for i in range(20):
+        link.enqueue(pb.Signal(id=str(i), source="a" * (60 << 10)))
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))
+    batches = []
+    while not out.empty():
+        batches.append(out.get_nowait().signals)
+    assert batches[0].dropped == 1
+    assert all(b.ByteSize() <= _link.MAX_BATCH_BYTES + 1024 for b in batches)
+    assert len(batches) > 1
+    assert sum(len(b.signals) for b in batches) == 20
+
+
+def test_an_unencodable_signal_is_dropped_not_sent() -> None:
+    class Unencodable:
+        def SerializeToString(self) -> bytes:  # noqa: N802 - protobuf's name
+            raise ValueError("can't encode")
+
+    link = Link(addr="127.0.0.1:1", patient="p", probe_kind="sdk-py", probe_version="0")
+    link.enqueue(Unencodable())  # type: ignore[arg-type]
+    link.enqueue(pb.Signal(id="ok"))
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))
+    batch = out.get_nowait().signals
+    assert [s.id for s in batch.signals] == ["ok"]
+    assert batch.dropped == 1
+
+
+def test_text_is_made_valid_utf8_and_bounded() -> None:
+    p = heals.Probe(heals.Config(patient="payments", healer="127.0.0.1:1"))
+    surrogate = "ok\udcff"
+    p.signal(
+        "crash",
+        surrogate,
+        surrogate,
+        data={surrogate: [surrogate, {"n": surrogate}], "long": "x" * 5000, "n": 1},
+    )
+    sig = p._link._buf[-1]
+    raw = sig.SerializeToString()
+    assert raw
+    assert "\ufffd" in sig.source
+    assert "\udcff" not in sig.source
+    assert len(sig.data["long"]) == 1000
+    assert sig.data["n"] == 1
+
+
+def test_the_kill_switch_is_read_again_before_the_remedy_runs(signer) -> None:
+    ran = []
+    ex: Executor
+
+    def validate(_p: heals.Params) -> None:
+        ex.set_kill_switch(True)
+
+    remedy = heals.Remedy(
+        name="bump",
+        description="Turns the kill switch on while it is validated.",
+        apply=lambda _p: ran.append(1),
+        validate=validate,
+        reversibility=heals.Reversibility.FORWARD_ONLY,
+    )
+    keys = adm.read_pinned([signer.path])
+    ex = Executor(patient="payments", keys=keys, remedies={"bump": remedy})
+    result = ex.handle(signer.sign(), "s-1")
+    assert result.reject_reason == pb.REJECT_REASON_KILL_SWITCH
+    assert not ran

@@ -177,18 +177,29 @@ def test_a_signed_treatment_runs_and_its_undo_works_once(serve, started, signer)
     started(p)
     wait_until(lambda: p.status().state == "ready")
 
-    s.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=signer.sign())))
+    s.healer.send(
+        pb.HealerMessage(
+            treatment=pb.TreatmentRequest(envelope=signer.sign(session_id=s.healer.session))
+        )
+    )
     applied = s.healer.results.get(timeout=5)
     assert applied.outcome == pb.OUTCOME_APPLIED
     assert len(applied.undo_ref) == 32
     assert tally.count == 1
 
-    undo = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref, step_index=1000)
+    undo = signer.sign(
+        session_id=s.healer.session,
+        action=pb.ACTION_ROLLBACK,
+        undo_ref=applied.undo_ref,
+        step_index=1000,
+    )
     s.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=undo)))
     assert s.healer.results.get(timeout=5).outcome == pb.OUTCOME_ROLLED_BACK
     assert tally.count == 0
 
-    again = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
+    again = signer.sign(
+        session_id=s.healer.session, action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref
+    )
     s.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=again)))
     assert s.healer.results.get(timeout=5).reject_reason == pb.REJECT_REASON_INVALID_PARAMS
 
@@ -198,7 +209,11 @@ def test_without_pinned_keys_nothing_runs(serve, started, signer) -> None:
     p, tally = probe_for(s.addr)
     started(p)
     wait_until(lambda: p.status().state == "ready")
-    s.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=signer.sign())))
+    s.healer.send(
+        pb.HealerMessage(
+            treatment=pb.TreatmentRequest(envelope=signer.sign(session_id=s.healer.session))
+        )
+    )
     assert s.healer.results.get(timeout=5).reject_reason == pb.REJECT_REASON_BAD_SIGNATURE
     assert tally.count == 0
 
@@ -392,7 +407,7 @@ def test_treatments_in_flight_are_bounded(serve, started, signer) -> None:
     started(p)
     wait_until(lambda: p.status().state == "ready")
     for i in range(3):
-        step = signer.sign(treatment_id=f"t{i}")
+        step = signer.sign(session_id=s.healer.session, treatment_id=f"t{i}")
         s.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=step)))
     busy = s.healer.results.get(timeout=5)
     assert (busy.treatment_id, busy.outcome, busy.reject_reason) == (

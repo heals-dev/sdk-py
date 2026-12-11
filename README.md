@@ -62,15 +62,23 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   match the host name, and carry the URI SAN `spiffe://heals.dev/healer`
   (`client_tls(..., healer_id=...)` names another), so no other certificate
   from the same CA can pose as the healer. Nothing is sent before that check.
-- **Plaintext only on loopback.** Without `credentials` the healer must be
-  `localhost`, `127.0.0.0/8` or `::1`; any other address is refused when the
-  `Probe` is built.
+- **Plaintext only on loopback.** Without `credentials` the healer must be a
+  `127.0.0.0/8` or `::1` address, or a name whose every address is one of
+  those (the probe then dials that address); anything else is refused when
+  the `Probe` is built.
+- **The session is this connection's.** Each Hello carries 16 fresh random
+  bytes, and the probe drops a Welcome whose session id doesn't start with
+  their hex: a step signed for one connection never runs on another, whoever
+  answers as the healer. Connecting (TCP and TLS) and the Welcome each have a
+  10 s deadline, and a message from the healer may be at most 4 MiB.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them (protocol 1.2 and later; this SDK speaks 1.3), then sent again after a reconnect. At most
   64 batches wait; past that the oldest is given up and reported as dropped.
   Everything for the healer goes through one bounded queue to one sender, so a
   slow healer holds signals in the bounded buffer (`max_buffer`) rather than
-  growing memory.
+  growing memory. A batch carries at most 1 MiB; a signal over 64 KiB
+  encoded is dropped and counted. Text is made valid UTF-8 (a lone surrogate
+  becomes U+FFFD) and bounded, so one bad string can't stop the link.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only if you add it to `allowed_algorithms`), this patient, not
@@ -80,7 +88,7 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   names the session it was issued for; a restart or reconnect starts a new
   one, so a captured step can't run again), a registered remedy, the
   kill switch off (`probe.set_kill_switch`, which never waits for a running
-  step), within the rate limit (6 a minute), and the remedy's own `validate`,
+  step, and is read again right before the remedy runs), within the rate limit (6 a minute), and the remedy's own `validate`,
   which runs within the same deadline as the remedy.
 - **Treatments in flight are bounded** (`max_treatments_in_flight`, 4 by
   default); a request beyond that is answered REJECTED `rate_limited` at once.

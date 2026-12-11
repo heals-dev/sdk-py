@@ -123,6 +123,11 @@ class Executor:
                 return rejected(envelope, step, reason or adm.Reason.BAD_SIGNATURE)
             self._nonces[step.nonce] = step.expires_at.ToDatetime(tzinfo=UTC) + adm.SKEW
             self._recent.append(now)
+            # Validation may have taken a while: the switch is read again
+            # right before the remedy (or rollback) runs.
+            if self._kill.is_set():
+                log.warning("heals: treatment refused: %s", adm.Reason.KILL_SWITCH)
+                return rejected(envelope, step, adm.Reason.KILL_SWITCH)
             result = self._run(step, params)
             log.info(
                 "heals: treatment %s step %d %s %s: %s",

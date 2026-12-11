@@ -18,9 +18,10 @@ anything is sent.
 from __future__ import annotations
 
 import ipaddress
+import socket
 import ssl
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -109,13 +110,39 @@ def split_addr(addr: str) -> tuple[str, int]:
 
 
 def is_loopback(host: str) -> bool:
-    """Whether host names this machine: localhost, 127.0.0.0/8 or ::1."""
-    if host.lower() == "localhost":
-        return True
+    """Whether host names this machine: a 127.0.0.0/8 or ::1 address, or a
+    name whose every address is one of those."""
+    return plaintext_target(host) is not None
+
+
+def plaintext_target(host: str, resolve: Callable[[str], list[str]] | None = None) -> str | None:
+    """The address to dial for a plaintext healer: a loopback IP as given, or
+    the loopback address a name resolves to (every address it resolves to
+    must be loopback). None for anything else."""
     try:
-        return ipaddress.ip_address(host).is_loopback
+        return host if ipaddress.ip_address(host).is_loopback else None
     except ValueError:
-        return False
+        pass
+    try:
+        addrs = [ipaddress.ip_address(ip) for ip in (resolve or _resolve)(host)]
+    except ValueError:
+        return None
+    if addrs and all(a.is_loopback for a in addrs):
+        return str(addrs[0])
+    return None
+
+
+def _resolve(host: str) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return []
+    return list(dict.fromkeys(str(info[4][0]).split("%", 1)[0] for info in infos))
+
+
+def join_addr(host: str, port: int) -> str:
+    """host:port, with an IPv6 address in brackets."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 def _python() -> str:

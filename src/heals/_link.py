@@ -17,6 +17,15 @@ Everything for the healer goes through one bounded queue to one sender, so
 a slow healer pushes back on the batching (signals then wait, bounded, in
 the buffer) instead of growing the queue.
 
+Each connection's Hello carries 16 fresh random bytes (probe_nonce); a
+Welcome whose session id doesn't start with their hex and a "." is not for
+this connection, and the link drops it and reconnects. So a session id, and
+every step signed for it, belongs to one connection, whoever answers as the
+healer. Connecting (TCP and TLS) and the Welcome each have a deadline, a
+message from the healer may be at most MAX_RECV_BYTES, and a batch carries at
+most MAX_BATCH_BYTES (a signal over MAX_SIGNAL_BYTES, or one that can't be
+encoded, is dropped and counted).
+
 Treatment requests run in a thread each, at most ``max_in_flight`` at a
 time; a request beyond that is answered REJECTED rate_limited at once.
 """
@@ -26,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import random
 import ssl
 import threading
@@ -38,6 +48,7 @@ from typing import Any
 from google.protobuf.timestamp_pb2 import Timestamp
 from grpclib.client import Channel, Stream
 from grpclib.config import Configuration
+from grpclib.exceptions import ProtocolError
 
 from . import _admission as adm
 from ._pb import probe_pb2 as pb
@@ -50,8 +61,16 @@ log = logging.getLogger("heals")
 #: The probe protocol version this link speaks.
 PROTOCOL_VERSION = "1.3"
 
+#: How long connecting (TCP and TLS) may take.
+CONNECT_TIMEOUT = 10.0
 #: How long a healer has to answer Hello.
-WELCOME_TIMEOUT = 30.0
+WELCOME_TIMEOUT = 10.0
+#: The largest message the healer may send.
+MAX_RECV_BYTES = 4 << 20
+#: A signal larger than this once encoded is dropped and counted.
+MAX_SIGNAL_BYTES = 64 << 10
+#: The most a batch carries, encoded.
+MAX_BATCH_BYTES = 1 << 20
 
 _Call = Stream[pb.ProbeMessage, pb.HealerMessage]
 
@@ -182,17 +201,28 @@ class Link:
         reached = "failed"
         try:
             async with ProbeLinkStub(channel).Connect.open() as call:
+                nonce = os.urandom(16)
                 hello = pb.Hello(
                     patient=self.patient,
                     probe_kind=self.probe_kind,
                     probe_version=self.probe_version,
                     protocol_version=PROTOCOL_VERSION,
                     remedies=list(self._remedies()),
+                    probe_nonce=nonce,
                 )
-                await call.send_message(pb.ProbeMessage(hello=hello))
+                # The first send connects (TCP and TLS).
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    await call.send_message(pb.ProbeMessage(hello=hello))
+                bound_receive(call, MAX_RECV_BYTES)
                 async with asyncio.timeout(WELCOME_TIMEOUT):
                     welcome = await self._await_welcome(call)
                 if welcome is None:
+                    return "failed"
+                if not own_session(welcome.session_id, nonce):
+                    log.warning(
+                        "heals: Welcome session %r isn't for this connection; reconnecting",
+                        welcome.session_id,
+                    )
                     return "failed"
                 reached = "ready"
                 self._set_status("ready", welcome.session_id)
@@ -331,8 +361,7 @@ class Link:
     async def _flush(self, out: asyncio.Queue[pb.ProbeMessage], max_batch: int) -> None:
         while True:
             with self._lock:
-                batch = self._buf[:max_batch]
-                del self._buf[:max_batch]
+                batch = self._take(max_batch)
                 dropped, self._dropped = self._dropped, 0
             if not batch and not dropped:
                 return
@@ -341,6 +370,31 @@ class Link:
             await out.put(pb.ProbeMessage(signals=sb))
             with self._lock:
                 self._sent += len(batch)
+
+    def _take(self, max_batch: int) -> list[pb.Signal]:
+        """The next batch, under the lock: at most max_batch signals and
+        MAX_BATCH_BYTES encoded. A signal over MAX_SIGNAL_BYTES, or one that
+        can't be encoded, is dropped and counted."""
+        batch: list[pb.Signal] = []
+        size = taken = 0
+        for signal in self._buf:
+            if len(batch) >= max_batch:
+                break
+            try:
+                n = len(signal.SerializeToString())
+            except Exception:  # noqa: BLE001 - an unencodable signal is dropped, never sent
+                n = MAX_SIGNAL_BYTES + 1
+            if n > MAX_SIGNAL_BYTES:
+                self._dropped += 1
+                taken += 1
+                continue
+            if batch and size + n > MAX_BATCH_BYTES:
+                break
+            batch.append(signal)
+            size += n
+            taken += 1
+        del self._buf[:taken]
+        return batch
 
     def _keep(self, sb: pb.SignalBatch) -> None:
         """Gives the batch an id and holds it until acknowledged. Past the bound
@@ -424,6 +478,32 @@ async def _unless[T](stopped: asyncio.Event, work: Coroutine[Any, Any, T]) -> T 
 def _settle(done: asyncio.Future[pb.TreatmentResult], result: pb.TreatmentResult) -> None:
     if not done.done():
         done.set_result(result)
+
+
+def own_session(session: str, nonce: bytes) -> bool:
+    """Whether a Welcome's session id belongs to the connection whose Hello
+    carried nonce: it starts with the nonce's hex and a "."."""
+    return len(nonce) == 16 and session.startswith(nonce.hex() + ".")
+
+
+def bound_receive(call: _Call, limit: int) -> None:
+    """Refuses any message from the healer over limit bytes before it is read.
+
+    grpclib reads a message's 5-byte prefix, then buffers as many bytes as the
+    prefix says, with no limit of its own. This wraps the stream's reads (after
+    the call's first send opened it) so a length over the limit ends the
+    session at once instead."""
+    # grpclib has no public hook for this.
+    stream = call._stream
+    read = stream.recv_data
+
+    async def recv_data(size: int) -> bytes:
+        if size > limit:
+            msg = f"message of {size} bytes from the healer, over the {limit}-byte limit"
+            raise ProtocolError(msg)
+        return await read(size)
+
+    stream.recv_data = recv_data  # type: ignore[method-assign]
 
 
 def _acknowledges(version: str) -> bool:

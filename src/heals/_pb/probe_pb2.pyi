@@ -137,7 +137,7 @@ class HealerMessage(_message.Message):
     def __init__(self, welcome: _Optional[_Union[Welcome, _Mapping]] = ..., treatment: _Optional[_Union[TreatmentRequest, _Mapping]] = ..., query: _Optional[_Union[Query, _Mapping]] = ..., heartbeat: _Optional[_Union[Heartbeat, _Mapping]] = ..., refusal: _Optional[_Union[Refusal, _Mapping]] = ..., batch_ack: _Optional[_Union[BatchAck, _Mapping]] = ...) -> None: ...
 
 class Hello(_message.Message):
-    __slots__ = ("patient", "probe_kind", "probe_version", "protocol_version", "remedies", "vitals", "queries")
+    __slots__ = ("patient", "probe_kind", "probe_version", "protocol_version", "remedies", "vitals", "queries", "probe_nonce")
     PATIENT_FIELD_NUMBER: _ClassVar[int]
     PROBE_KIND_FIELD_NUMBER: _ClassVar[int]
     PROBE_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -145,6 +145,7 @@ class Hello(_message.Message):
     REMEDIES_FIELD_NUMBER: _ClassVar[int]
     VITALS_FIELD_NUMBER: _ClassVar[int]
     QUERIES_FIELD_NUMBER: _ClassVar[int]
+    PROBE_NONCE_FIELD_NUMBER: _ClassVar[int]
     patient: str
     probe_kind: str
     probe_version: str
@@ -152,7 +153,8 @@ class Hello(_message.Message):
     remedies: _containers.RepeatedCompositeFieldContainer[RemedyDescriptor]
     vitals: _containers.RepeatedScalarFieldContainer[str]
     queries: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, patient: _Optional[str] = ..., probe_kind: _Optional[str] = ..., probe_version: _Optional[str] = ..., protocol_version: _Optional[str] = ..., remedies: _Optional[_Iterable[_Union[RemedyDescriptor, _Mapping]]] = ..., vitals: _Optional[_Iterable[str]] = ..., queries: _Optional[_Iterable[str]] = ...) -> None: ...
+    probe_nonce: bytes
+    def __init__(self, patient: _Optional[str] = ..., probe_kind: _Optional[str] = ..., probe_version: _Optional[str] = ..., protocol_version: _Optional[str] = ..., remedies: _Optional[_Iterable[_Union[RemedyDescriptor, _Mapping]]] = ..., vitals: _Optional[_Iterable[str]] = ..., queries: _Optional[_Iterable[str]] = ..., probe_nonce: _Optional[bytes] = ...) -> None: ...
 
 class Welcome(_message.Message):
     __slots__ = ("session_id", "server_time", "max_batch_size", "heartbeat_seconds", "protocol_version")

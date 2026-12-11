@@ -120,13 +120,20 @@ class Probe:
         if not config.patient or not config.healer:
             msg = "heals: Config.patient and Config.healer are required"
             raise HealsError(msg)
-        host, _ = _tls.split_addr(config.healer)
-        if config.credentials is None and not _tls.is_loopback(host):
-            msg = (
-                f"heals: plaintext to {config.healer} refused; use client_tls, "
-                "or a healer on loopback (localhost, 127.0.0.0/8, ::1)"
-            )
-            raise HealsError(msg)
+        host, port = _tls.split_addr(config.healer)
+        dial = config.healer
+        if config.credentials is None:
+            # Plaintext only to this machine. A name is resolved once, every
+            # address must be loopback, and the link dials that address.
+            target = _tls.plaintext_target(host)
+            if target is None:
+                msg = (
+                    f"heals: plaintext to {config.healer} refused; use client_tls, "
+                    "or a healer on loopback (127.0.0.0/8, ::1, or a name that "
+                    "resolves only to them)"
+                )
+                raise HealsError(msg)
+            dial = _tls.join_addr(target, port)
         self._cfg = config
         try:
             self._keys = _admission.read_pinned(config.healer_keys)
@@ -140,7 +147,7 @@ class Probe:
         self._thread: threading.Thread | None = None
         self._executor: Executor | None = None
         self._link = Link(
-            addr=config.healer,
+            addr=dial,
             patient=config.patient,
             probe_kind="sdk-py",
             probe_version=VERSION,
@@ -252,22 +259,25 @@ class Probe:
             raise HealsError(msg)
         data = Struct()
         try:
-            data.update(dict(s.data))
+            data.update(_clean(dict(s.data)))
         except (TypeError, ValueError) as err:
             msg = f"heals: signal data must be JSON-like: {err}"
             raise HealsError(msg) from err
         at = Timestamp()
         at.FromDatetime(s.at or datetime.now(UTC))
+        # Protobuf strings must be valid UTF-8: a lone surrogate would make
+        # every batch it sits in fail to encode. Bad characters become U+FFFD.
+        source, subject = _text(s.source, 200), _text(s.subject, 200)
         return pb.Signal(
             id=secrets.token_hex(16),
-            source=s.source,
-            type="heals.signal." + s.kind,
-            subject=s.subject,
+            source=source,
+            type="heals.signal." + _text(s.kind, 200),
+            subject=subject,
             time=at,
             data=data,
             patient=self._cfg.patient,
             severity=cast("pb.Severity", pb.Severity.Value("SEVERITY_" + s.severity.upper())),
-            fingerprint=fingerprint(self._cfg.patient, s.kind, s.source, s.subject),
+            fingerprint=fingerprint(self._cfg.patient, s.kind, source, subject),
         )
 
     def _descriptors(self) -> list[pb.RemedyDescriptor]:
@@ -297,3 +307,21 @@ def client_tls(
     when this Python can't offer that (it needs Python 3.15+ with OpenSSL
     3.5+); it never falls back to P-384."""
     return _tls.client_context(cert_file, key_file, ca_file, healer_id)
+
+
+def _text(value: str, limit: int) -> str:
+    """value as valid UTF-8 text (lone surrogates become U+FFFD), cut to limit
+    characters."""
+    return value.encode("utf-8", "surrogatepass").decode("utf-8", "replace")[:limit]
+
+
+def _clean(value: Any) -> Any:
+    """Every string in value (dict keys and values, at any depth) made valid
+    UTF-8 and bounded; anything else is left as it is."""
+    if isinstance(value, str):
+        return _text(value, 1000)
+    if isinstance(value, Mapping):
+        return {(_text(k, 200) if isinstance(k, str) else k): _clean(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_clean(v) for v in value]
+    return value

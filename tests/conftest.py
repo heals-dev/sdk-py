@@ -37,7 +37,9 @@ def wait_until(fn: Callable[[], Any], timeout: float = 5.0) -> Any:
 
 class FakeHealer(ProbeLinkBase):
     """mode: "ack" acknowledges batches, "silent" doesn't, "refuse" refuses Hello,
-    "old" welcomes like a 1.1 healer (no acks), "retry" asks once for a retry."""
+    "old" welcomes like a 1.1 healer (no acks), "retry" asks once for a retry,
+    "foreign" welcomes with a session id for another connection, "mute" never
+    answers Hello, "huge" sends a message over the probe's receive limit."""
 
     def __init__(self, mode: str = "ack") -> None:
         self.mode = mode
@@ -46,6 +48,8 @@ class FakeHealer(ProbeLinkBase):
         self._out: asyncio.Queue[pb.HealerMessage | None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._retried = False
+        #: The session id of the last Welcome: the hex of the probe's nonce, ".", "s-1".
+        self.session = ""
 
     async def Connect(self, stream) -> None:  # noqa: N802 - gRPC method name
         out: asyncio.Queue[pb.HealerMessage | None] = asyncio.Queue()
@@ -71,11 +75,22 @@ class FakeHealer(ProbeLinkBase):
                 out.put_nowait(pb.HealerMessage(refusal=pb.Refusal(reason="nope", detail="test")))
                 out.put_nowait(None)
                 return
+            if self.mode == "mute":
+                return
             version = "" if self.mode == "old" else "1.3"
+            self.session = msg.hello.probe_nonce.hex() + ".s-1"
+            if self.mode == "foreign":
+                self.session = "00" * 16 + ".stolen"
             welcome = pb.Welcome(
-                session_id="s-1", max_batch_size=1, heartbeat_seconds=1, protocol_version=version
+                session_id=self.session,
+                max_batch_size=1,
+                heartbeat_seconds=1,
+                protocol_version=version,
             )
             out.put_nowait(pb.HealerMessage(welcome=welcome))
+            if self.mode == "huge":
+                big = pb.Query(query_id="q", name="x" * (4 << 20))
+                out.put_nowait(pb.HealerMessage(query=big))
         elif kind == "signals" and self.mode in ("ack", "retry"):
             retry = self.mode == "retry" and not self._retried
             self._retried = self._retried or retry
