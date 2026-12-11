@@ -148,10 +148,13 @@ class Executor:
                     session_id=session,
                 ),
             )
+            # A step refused past the session check spends its nonce as well:
+            # sent again later in the session, it is a replay, not a second chance.
+            if step is not None and adm.spends_nonce(step, reason):
+                self._nonces[step.nonce] = step.expires_at.ToDatetime(tzinfo=UTC) + adm.SKEW
             if reason is not None or step is None:
                 log.warning("heals: treatment refused: %s", reason)
                 return rejected(envelope, step, reason or adm.Reason.BAD_SIGNATURE)
-            self._nonces[step.nonce] = step.expires_at.ToDatetime(tzinfo=UTC) + adm.SKEW
             self._recent.append(now)
             # Validation may have taken a while: the switch is read again
             # right before the remedy (or rollback) runs.
@@ -246,7 +249,11 @@ class Executor:
                 box["value"] = fn(left)
             except TimeoutError:
                 box["err"] = "deadline exceeded"
-            except Exception as err:  # noqa: BLE001 - any failure of a remedy is reported, never raised
+            except BaseException as err:  # noqa: BLE001 - any failure of a remedy is reported, never raised
+                # BaseException too: a remedy that exits with SystemExit,
+                # KeyboardInterrupt, GeneratorExit or a CancelledError from an
+                # await of its own has failed, not succeeded. This runs in a
+                # worker thread, so re-raising would only end that thread.
                 box["err"] = _short(f"{type(err).__name__}: {err}")
             finally:
                 with self._run_lock:

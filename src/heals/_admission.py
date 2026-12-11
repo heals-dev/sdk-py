@@ -59,9 +59,29 @@ class Reason(StrEnum):
     RATE_LIMITED = "rate_limited"
     INVALID_PARAMS = "invalid_params"
 
+    def spends_nonce(self) -> bool:
+        """Whether a step refused for this reason uses up its nonce, so the
+        same envelope is a replay from then on: every refusal past the
+        signature, patient, expiry and session checks. An admitted step always
+        does (see spends_nonce)."""
+        return self in _SPENDS_NONCE
+
     def wire(self) -> pb.RejectReason:
         """The RejectReason enum value on the wire."""
         return cast("pb.RejectReason", pb.RejectReason.Value("REJECT_REASON_" + self.value.upper()))
+
+
+_SPENDS_NONCE = frozenset(
+    {Reason.UNKNOWN_REMEDY, Reason.KILL_SWITCH, Reason.RATE_LIMITED, Reason.INVALID_PARAMS}
+)
+
+
+def spends_nonce(step: pb.TreatmentStep | None, reason: Reason | None) -> bool:
+    """Whether admit's outcome uses up the step's nonce: an admitted step, or
+    one refused past the session check. A step refused for a passing reason
+    (the kill switch, a rate limit, its params) can't be sent again and run
+    later in the session."""
+    return step is not None and (reason is None or reason.spends_nonce())
 
 
 @dataclass(frozen=True)

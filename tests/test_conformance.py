@@ -68,8 +68,9 @@ def test_admission_order(case: dict) -> None:
         store_started_at=datetime.fromisoformat(cx["store_started_at"]),
         session_id=cx["session_id"],
     )
-    _step, reason = adm.admit(envelope(case), ctx)
+    step, reason = adm.admit(envelope(case), ctx)
     assert (reason.value if reason else "ok") == case["expect"]
+    assert adm.spends_nonce(step, reason) == case["spends_nonce"]
 
 
 def test_order_matches_the_protocol() -> None:

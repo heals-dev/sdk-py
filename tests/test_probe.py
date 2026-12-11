@@ -316,6 +316,71 @@ def test_failures_are_reported_and_the_probe_carries_on(signer) -> None:
     assert tally.count == 1
 
 
+@pytest.mark.parametrize(
+    "exc", [SystemExit(3), KeyboardInterrupt(), GeneratorExit(), asyncio.CancelledError()]
+)
+def test_a_remedy_that_exits_with_a_base_exception_has_failed(signer, exc) -> None:
+    """validate, apply and rollback that end with a BaseException that is not
+    an Exception fail the step: they never count as success."""
+    applied: list[int] = []
+
+    def boom(*_a: Any) -> None:
+        raise exc
+
+    def remedy(name: str, **kw: Any) -> heals.Remedy:
+        return heals.Remedy(name=name, description="d", **kw)
+
+    remedies = {
+        "refuses": remedy("refuses", apply=lambda _p: applied.append(1), validate=boom),
+        "dies": remedy("dies", apply=boom, rollback=lambda _u: None),
+        "undo": remedy("undo", apply=lambda _p: 1, rollback=boom),
+        "ok": remedy("ok", apply=lambda _p: 1, rollback=lambda _u: None),
+    }
+    ex = Executor(
+        patient="payments",
+        keys=adm.read_pinned([signer.path]),
+        remedies=remedies,
+        timeout=1,
+        per_minute=50,
+    )
+    refused = ex.handle(signer.sign(remedy="refuses"), "s-1")
+    assert (refused.outcome, refused.reject_reason) == (
+        pb.OUTCOME_REJECTED,
+        pb.REJECT_REASON_INVALID_PARAMS,
+    )
+    assert applied == []
+    died = ex.handle(signer.sign(remedy="dies"), "s-1")
+    assert died.outcome == pb.OUTCOME_FAILED
+    assert died.undo_ref == ""
+    assert type(exc).__name__ in died.detail
+    applied_ok = ex.handle(signer.sign(remedy="undo"), "s-1")
+    assert applied_ok.outcome == pb.OUTCOME_APPLIED
+    undo = ex.handle(
+        signer.sign(remedy="undo", action=pb.ACTION_ROLLBACK, undo_ref=applied_ok.undo_ref), "s-1"
+    )
+    assert undo.outcome == pb.OUTCOME_FAILED
+    # The probe carries on.
+    ok = ex.handle(signer.sign(remedy="ok"), "s-1")
+    assert ok.outcome == pb.OUTCOME_APPLIED
+
+
+def test_a_refused_step_spends_its_nonce(signer) -> None:
+    """A step refused past the session check is a replay when sent again in
+    the same session, once the refusal no longer holds; one refused at the
+    session check keeps its nonce."""
+    ex, tally, _ = executor_for(signer)
+    killed = signer.sign()
+    ex.set_kill_switch(True)
+    assert ex.handle(killed, "s-1").reject_reason == pb.REJECT_REASON_KILL_SWITCH
+    ex.set_kill_switch(False)
+    assert ex.handle(killed, "s-1").reject_reason == pb.REJECT_REASON_REPLAY
+
+    elsewhere = signer.sign()
+    assert ex.handle(elsewhere, "s-0").reject_reason == pb.REJECT_REASON_REPLAY
+    assert ex.handle(elsewhere, "s-1").outcome == pb.OUTCOME_APPLIED
+    assert tally.count == 1
+
+
 def test_forward_only_and_async_remedies(signer) -> None:
     ex, tally, _ = executor_for(signer)
     r = ex.handle(signer.sign(remedy="restart"), "s-1")
