@@ -32,6 +32,7 @@ from google.protobuf import json_format
 from google.protobuf.message import DecodeError
 
 from . import _admission as adm
+from ._logtext import quoted
 from ._pb import probe_pb2 as pb
 from ._types import Params, Remedy, Reversibility
 
@@ -147,10 +148,10 @@ class Executor:
             result = self._run(step, params)
             log.info(
                 "heals: treatment %s step %d %s %s: %s",
-                step.treatment_id,
+                quoted(step.treatment_id),
                 step.step_index,
                 pb.Action.Name(step.action),
-                step.remedy,
+                quoted(step.remedy),
                 pb.Outcome.Name(result.outcome),
             )
             return result

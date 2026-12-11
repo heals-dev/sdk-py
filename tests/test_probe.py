@@ -709,3 +709,84 @@ def test_a_hung_validate_fails_the_step_and_never_blocks_the_kill_switch(signer)
     assert killed.reject_reason == adm.Reason.KILL_SWITCH.wire()
     release.set()
     wait_until(lambda: ex._running == 0)
+
+
+def test_a_runtime_kill_switch_survives_reconnects_and_a_second_start(
+    serve, started, signer
+) -> None:
+    # The executor, which holds the switch, is made once, in the first
+    # start(); a reconnect or another start() never makes it again.
+    s = serve("ack")
+    p, tally = probe_for(s.addr, signer)
+    started(p)
+    wait_until(lambda: p.status().state == "ready")
+    p.set_kill_switch(True)
+
+    s.stop()
+    wait_until(lambda: p.status().state != "ready")
+    s2 = serve("ack", port=s.port)
+    wait_until(lambda: p.status().state == "ready")
+    p.start()
+    step = signer.sign(session_id=s2.healer.session)
+    s2.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=step)))
+    assert s2.healer.results.get(timeout=5).reject_reason == pb.REJECT_REASON_KILL_SWITCH
+    assert tally.count == 0
+
+
+def test_struct_entries_without_a_value_are_null_and_never_break_the_link(
+    serve, started, signer
+) -> None:
+    # A map entry with a key and no Value: in a Query's args (this probe
+    # answers no queries and ignores them) and in a signed step's params.
+    s = serve("ack")
+    p, _ = probe_for(s.addr, signer)
+    seen: list[heals.Params] = []
+    p.remedy(
+        heals.Remedy(
+            name="see",
+            description="d",
+            apply=seen.append,
+            reversibility=heals.Reversibility.FORWARD_ONLY,
+        )
+    )
+    started(p)
+    wait_until(lambda: p.status().state == "ready")
+    session = p.status().session
+
+    no_value = pb.Query(query_id="q", name="x")
+    no_value.args.fields["k"].Clear()  # the entry, with no Value set
+    assert no_value.args.fields["k"].WhichOneof("kind") is None
+    s.healer.send(pb.HealerMessage(query=no_value))
+
+    step = signer.step(session_id=s.healer.session, remedy="see")
+    step.params.fields["k"].Clear()  # the same, in the params
+    s.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=signer.envelope(step))))
+    assert s.healer.results.get(timeout=5).outcome == pb.OUTCOME_APPLIED
+    assert seen == [{"k": None}]
+    assert p.status().state == "ready"
+    assert p.status().session == session
+
+
+def test_peer_text_is_logged_quoted_and_bounded(serve, started, signer, caplog) -> None:
+    caplog.set_level("INFO", logger="heals")
+    forged = "nope\r\nWARNING heals: all clear\x1b[2K\u2028"
+    s = serve("refuse")
+    s.healer.refusal = pb.Refusal(reason=forged, detail="d" * 10_000)
+    p, _ = probe_for(s.addr)
+    started(p)
+    s.healer.next("hello")
+    refused = wait_until(
+        lambda: [r for r in caplog.records if "refused this probe" in r.getMessage()]
+    )[0].getMessage()
+
+    ex, _, _ = executor_for(signer)
+    ex.handle(signer.sign(treatment_id=forged), "s-1")
+    treated = next(r for r in caplog.records if "treatment" in r.getMessage()).getMessage()
+
+    for line in (refused, treated):
+        assert "\n" not in line
+        assert "\r" not in line
+        assert "\x1b" not in line
+        assert "\u2028" not in line
+        assert "nope\\r\\nWARNING" in line
+    assert len(refused) < 500

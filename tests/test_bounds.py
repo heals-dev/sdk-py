@@ -5,6 +5,7 @@ the kill switch read again before a remedy runs."""
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ import heals
 from heals import _admission as adm
 from heals import _link, _tls
 from heals._link import Link, own_session
+from heals._logtext import MAX_LOGGED, quoted
 from heals._pb import probe_pb2 as pb
 from heals._treat import Executor
 
@@ -203,3 +205,53 @@ def test_a_session_cancelled_before_a_treatment_starts_frees_its_slot() -> None:
     asyncio.run(run())
     wait_until(lambda: link.stats().treating == 0)
     assert treated == ["s-1"]
+
+
+def test_peer_text_for_logs_is_escaped_and_cut() -> None:
+    assert quoted("ok") == "'ok'"
+    assert quoted("a\r\nb\x00\u2028") == r"'a\r\nb\x00\u2028'"
+    assert quoted(ValueError("x\ny")) == r"'x\ny'"
+    assert len(quoted("a" * 10_000)) <= MAX_LOGGED + 3
+    assert len(quoted("\x00" * 10_000)) <= MAX_LOGGED + 3
+    assert quoted("\x00" * 10_000).endswith("...")
+
+
+def test_an_oversized_signal_is_dropped_when_buffered_not_held() -> None:
+    link = Link(addr="127.0.0.1:1", patient="p", probe_kind="sdk-py", probe_version="0")
+    link.enqueue(pb.Signal(id="big", source="a" * (_link.MAX_SIGNAL_BYTES + 1)))
+    link.enqueue(pb.Signal(id="ok"))
+    stats = link.stats()
+    assert stats.buffered == 1
+    assert stats.dropped == 1
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))
+    batch = out.get_nowait().signals
+    assert [s.id for s in batch.signals] == ["ok"]
+    assert batch.dropped == 1
+
+
+def test_a_send_that_stalls_ends_the_session(monkeypatch) -> None:
+    """A healer that withholds flow-control window: the send never finishes.
+    The session ends at the send deadline, and the link reconnects."""
+    monkeypatch.setattr(_link, "SEND_TIMEOUT", 0.1)
+
+    class Stalled:
+        async def send_message(self, _msg: pb.ProbeMessage) -> None:
+            await asyncio.Event().wait()
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            await asyncio.Event().wait()
+            return None
+
+    link = Link(addr="127.0.0.1:1", patient="p", probe_kind="sdk-py", probe_version="0")
+    welcome = pb.Welcome(session_id="s", max_batch_size=1, heartbeat_seconds=1)
+
+    async def go() -> None:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue(link.max_outbound)
+        out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))
+        await asyncio.wait_for(link._serve(Stalled(), welcome, out), 5)  # type: ignore[arg-type]
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(go())
+    assert time.monotonic() - started < 2

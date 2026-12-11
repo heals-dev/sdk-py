@@ -48,6 +48,8 @@ class FakeHealer(ProbeLinkBase):
         self._out: asyncio.Queue[pb.HealerMessage | None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._retried = False
+        #: What "refuse" mode answers Hello with.
+        self.refusal = pb.Refusal(reason="nope", detail="test")
         #: The session id of the last Welcome: the hex of the probe's nonce, ".", "s-1".
         self.session = ""
 
@@ -72,7 +74,7 @@ class FakeHealer(ProbeLinkBase):
         kind = msg.WhichOneof("body")
         if kind == "hello":
             if self.mode == "refuse":
-                out.put_nowait(pb.HealerMessage(refusal=pb.Refusal(reason="nope", detail="test")))
+                out.put_nowait(pb.HealerMessage(refusal=self.refusal))
                 out.put_nowait(None)
                 return
             if self.mode == "mute":

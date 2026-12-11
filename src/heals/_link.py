@@ -24,7 +24,10 @@ every step signed for it, belongs to one connection, whoever answers as the
 healer. Connecting (TCP and TLS) and the Welcome each have a deadline, a
 message from the healer may be at most MAX_RECV_BYTES, and a batch carries at
 most MAX_BATCH_BYTES (a signal over MAX_SIGNAL_BYTES, or one that can't be
-encoded, is dropped and counted).
+encoded, is dropped and counted, as it is buffered). A message to the healer
+that can't be sent within SEND_TIMEOUT (a healer that stops reading, or
+withholds HTTP/2 flow-control window) ends the session: the link reconnects
+after a backoff. Text from the healer is logged quoted and cut short.
 
 Treatment requests run in a thread each, at most ``max_in_flight`` at a
 time; a request beyond that is answered REJECTED rate_limited at once.
@@ -51,6 +54,7 @@ from grpclib.config import Configuration
 from grpclib.exceptions import ProtocolError
 
 from . import _admission as adm
+from ._logtext import quoted
 from ._pb import probe_pb2 as pb
 from ._pb.probe_grpc import ProbeLinkStub
 from ._tls import split_addr
@@ -65,6 +69,8 @@ PROTOCOL_VERSION = "1.3"
 CONNECT_TIMEOUT = 10.0
 #: How long a healer has to answer Hello.
 WELCOME_TIMEOUT = 10.0
+#: How long one message to the healer may take to send; past it, reconnect.
+SEND_TIMEOUT = 30.0
 #: The largest message the healer may send.
 MAX_RECV_BYTES = 4 << 20
 #: A signal larger than this once encoded is dropped and counted.
@@ -144,8 +150,14 @@ class Link:
         self._in_flight = 0
 
     def enqueue(self, signal: pb.Signal) -> None:
-        """Buffers a signal, dropping the oldest when the buffer is full. Safe
-        from any thread."""
+        """Buffers a signal, dropping the oldest when the buffer is full. A
+        signal over MAX_SIGNAL_BYTES encoded, or one that can't be encoded, is
+        dropped and counted at once, so the buffer never holds one while the
+        healer is unreachable. Safe from any thread."""
+        if _encoded_size(signal) > MAX_SIGNAL_BYTES:
+            with self._lock:
+                self._dropped += 1
+            return
         with self._lock:
             self._buf.append(signal)
             over = len(self._buf) - self.max_buffer
@@ -220,8 +232,8 @@ class Link:
                     return "failed"
                 if not own_session(welcome.session_id, nonce):
                     log.warning(
-                        "heals: Welcome session %r isn't for this connection; reconnecting",
-                        welcome.session_id,
+                        "heals: Welcome session %s isn't for this connection; reconnecting",
+                        quoted(welcome.session_id),
                     )
                     return "failed"
                 reached = "ready"
@@ -233,7 +245,7 @@ class Link:
         except _RefusedError:
             return "refused"
         except Exception as err:  # noqa: BLE001 - any failure of the link means: reconnect
-            log.debug("heals: healer link: %s: %s", type(err).__name__, err)
+            log.debug("heals: healer link: %s: %s", type(err).__name__, quoted(err))
         finally:
             channel.close()
         return reached
@@ -246,8 +258,8 @@ class Link:
         if kind == "refusal":
             log.warning(
                 "heals: healer refused this probe: %s (%s)",
-                first.refusal.reason,
-                first.refusal.detail,
+                quoted(first.refusal.reason),
+                quoted(first.refusal.detail),
             )
             raise _RefusedError
         if kind == "welcome":
@@ -277,7 +289,9 @@ class Link:
     @staticmethod
     async def _send(call: _Call, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         while True:
-            await call.send_message(await out.get())
+            msg = await out.get()
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await call.send_message(msg)
 
     async def _read(
         self,
@@ -345,7 +359,7 @@ class Link:
             try:
                 result = self._treat_one(envelope, session)
             except Exception as err:  # noqa: BLE001 - reported, never raised
-                log.warning("heals: treatment failed: %s", err)
+                log.warning("heals: treatment failed: %s", quoted(err))
                 result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
             finally:
                 with self._lock:
@@ -391,10 +405,7 @@ class Link:
         for signal in self._buf:
             if len(batch) >= max_batch:
                 break
-            try:
-                n = len(signal.SerializeToString())
-            except Exception:  # noqa: BLE001 - an unencodable signal is dropped, never sent
-                n = MAX_SIGNAL_BYTES + 1
+            n = _encoded_size(signal)
             if n > MAX_SIGNAL_BYTES:
                 self._dropped += 1
                 taken += 1
@@ -489,6 +500,14 @@ async def _unless[T](stopped: asyncio.Event, work: Coroutine[Any, Any, T]) -> T 
 def _settle(done: asyncio.Future[pb.TreatmentResult], result: pb.TreatmentResult) -> None:
     if not done.done():
         done.set_result(result)
+
+
+def _encoded_size(signal: pb.Signal) -> int:
+    """The signal's encoded size; over MAX_SIGNAL_BYTES when it can't be encoded."""
+    try:
+        return len(signal.SerializeToString())
+    except Exception:  # noqa: BLE001 - an unencodable signal is dropped, never sent
+        return MAX_SIGNAL_BYTES + 1
 
 
 def own_session(session: str, nonce: bytes) -> bool:

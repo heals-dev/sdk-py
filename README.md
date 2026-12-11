@@ -70,14 +70,19 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   bytes, and the probe drops a Welcome whose session id doesn't start with
   their hex: a step signed for one connection never runs on another, whoever
   answers as the healer. Connecting (TCP and TLS) and the Welcome each have a
-  10 s deadline, and a message from the healer may be at most 4 MiB.
+  10 s deadline, a message from the healer may be at most 4 MiB, and one
+  that can't be sent to the healer within 30 s (a healer that stops reading)
+  ends the session, so the probe reconnects. Text from the healer (a refusal,
+  a session id, a treatment id) is logged quoted and cut to 200 characters,
+  so it can't forge log lines.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them (protocol 1.2 and later; this SDK speaks 1.3), then sent again after a reconnect. At most
   64 batches wait; past that the oldest is given up and reported as dropped.
   Everything for the healer goes through one bounded queue to one sender, so a
   slow healer holds signals in the bounded buffer (`max_buffer`) rather than
   growing memory. A batch carries at most 1 MiB; a signal over 64 KiB
-  encoded is dropped and counted. Text is made valid UTF-8 (a lone surrogate
+  encoded is dropped and counted as it is reported, so none is held while
+  the healer is unreachable. Text is made valid UTF-8 (a lone surrogate
   becomes U+FFFD) and bounded, so one bad string can't stop the link.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
@@ -131,6 +136,7 @@ healer and the runbook the healer needs.
 | `src/heals/__init__.py` | The public API: `Probe`, `Config`, `Remedy`, `Signal`, the enums, `client_tls` |
 | `src/heals/_admission.py` | The admission checks and the healer key files |
 | `src/heals/_link.py` | The probe link: Hello, batches and acknowledgements, heartbeats, reconnects |
+| `src/heals/_logtext.py` | Text from the healer, quoted and bounded for logs |
 | `src/heals/_tls.py` | The TLS profile (TLS 1.3, AES-256-GCM, ML-KEM-1024) and the loopback rule |
 | `src/heals/_treat.py` | Treatments: admission, then the remedy with a deadline |
 | `src/heals/_pb/` | Code generated from `proto/` by `gen.sh` (committed) |
