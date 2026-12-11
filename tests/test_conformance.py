@@ -66,6 +66,7 @@ def test_admission_order(case: dict) -> None:
         validate=validate,
         allowed_algorithms=tuple(cx["allowed_algorithms"]),
         store_started_at=datetime.fromisoformat(cx["store_started_at"]),
+        session_id=cx["session_id"],
     )
     _step, reason = adm.admit(envelope(case), ctx)
     assert (reason.value if reason else "ok") == case["expect"]

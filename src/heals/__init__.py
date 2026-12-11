@@ -274,13 +274,13 @@ class Probe:
         with self._lock:
             return [self._remedies[n].descriptor() for n in sorted(self._remedies)]
 
-    def _treat(self, envelope: pb.SignedEnvelope) -> pb.TreatmentResult:
+    def _treat(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
         executor = self._executor
         if executor is None:  # pragma: no cover - start() sets it before the link runs
             return pb.TreatmentResult(
                 outcome=pb.OUTCOME_REJECTED, reject_reason=pb.REJECT_REASON_UNKNOWN_REMEDY
             )
-        return executor.handle(envelope)
+        return executor.handle(envelope, session)
 
 
 def client_tls(

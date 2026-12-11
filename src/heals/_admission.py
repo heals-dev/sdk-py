@@ -90,6 +90,11 @@ class Context:
     #: so a restart soon after a step was issued can't readmit it. Every probe
     #: sets it; None sets no bound.
     store_started_at: datetime | None = None
+    #: The probe's current session (Welcome.session_id). A step issued for
+    #: another session, or for none, is a replay: a restart or reconnect starts
+    #: a new session, so a captured step can't run again, whatever its times
+    #: say (protocol 1.3). Empty admits nothing.
+    session_id: str = ""
 
 
 def admit(
@@ -102,6 +107,7 @@ def admit(
     checks: tuple[tuple[Callable[[], bool], Reason], ...] = (
         (lambda: step.patient == ctx.patient, Reason.PATIENT_MISMATCH),
         (lambda: _fresh(step, ctx.now, ctx.store_started_at), Reason.EXPIRED),
+        (lambda: bool(ctx.session_id) and step.session_id == ctx.session_id, Reason.REPLAY),
         (lambda: not ctx.seen_nonce(step.nonce), Reason.REPLAY),
         (lambda: ctx.registered(step.remedy), Reason.UNKNOWN_REMEDY),
         (lambda: not ctx.kill_switch, Reason.KILL_SWITCH),

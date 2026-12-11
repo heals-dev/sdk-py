@@ -66,7 +66,7 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   `localhost`, `127.0.0.0/8` or `::1`; any other address is refused when the
   `Probe` is built.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
-  acknowledges them (protocol 1.2), then sent again after a reconnect. At most
+  acknowledges them (protocol 1.2 and later; this SDK speaks 1.3), then sent again after a reconnect. At most
   64 batches wait; past that the oldest is given up and reported as dropped.
   Everything for the healer goes through one bounded queue to one sender, so a
   slow healer holds signals in the bounded buffer (`max_buffer`) rather than
@@ -76,8 +76,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   Ed25519 only if you add it to `allowed_algorithms`), this patient, not
   expired (30 s of clock skew allowed; a step issued more than 30 s in the
   future, valid for more than 300 s, or issued before this probe started is
-  expired too, so a captured step can't be replayed after a restart), not
-  replayed, a registered remedy, the
+  expired too), issued for this link's session and not replayed (every step
+  names the session it was issued for; a restart or reconnect starts a new
+  one, so a captured step can't run again), a registered remedy, the
   kill switch off (`probe.set_kill_switch`, which never waits for a running
   step), within the rate limit (6 a minute), and the remedy's own `validate`,
   which runs within the same deadline as the remedy.

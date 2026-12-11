@@ -71,7 +71,7 @@ class FakeHealer(ProbeLinkBase):
                 out.put_nowait(pb.HealerMessage(refusal=pb.Refusal(reason="nope", detail="test")))
                 out.put_nowait(None)
                 return
-            version = "" if self.mode == "old" else "1.2"
+            version = "" if self.mode == "old" else "1.3"
             welcome = pb.Welcome(
                 session_id="s-1", max_batch_size=1, heartbeat_seconds=1, protocol_version=version
             )
@@ -182,6 +182,8 @@ class Signer:
             "action": pb.ACTION_APPLY,
             "remedy": "bump",
             "nonce": secrets.token_bytes(16),
+            # The fake healer's Welcome names session "s-1" (protocol 1.3).
+            "session_id": "s-1",
         }
         fields.update(overrides)
         return pb.TreatmentStep(params=params, issued_at=issued, expires_at=expires, **fields)

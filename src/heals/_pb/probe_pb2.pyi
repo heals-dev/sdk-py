@@ -245,7 +245,7 @@ class BatchAck(_message.Message):
     def __init__(self, batch_id: _Optional[int] = ..., accepted: _Optional[int] = ..., rejected: _Optional[int] = ..., retry: _Optional[bool] = ...) -> None: ...
 
 class TreatmentStep(_message.Message):
-    __slots__ = ("treatment_id", "step_index", "patient", "action", "remedy", "params", "undo_ref", "issued_at", "expires_at", "nonce")
+    __slots__ = ("treatment_id", "step_index", "patient", "action", "remedy", "params", "undo_ref", "issued_at", "expires_at", "nonce", "session_id")
     TREATMENT_ID_FIELD_NUMBER: _ClassVar[int]
     STEP_INDEX_FIELD_NUMBER: _ClassVar[int]
     PATIENT_FIELD_NUMBER: _ClassVar[int]
@@ -256,6 +256,7 @@ class TreatmentStep(_message.Message):
     ISSUED_AT_FIELD_NUMBER: _ClassVar[int]
     EXPIRES_AT_FIELD_NUMBER: _ClassVar[int]
     NONCE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     treatment_id: str
     step_index: int
     patient: str
@@ -266,7 +267,8 @@ class TreatmentStep(_message.Message):
     issued_at: _timestamp_pb2.Timestamp
     expires_at: _timestamp_pb2.Timestamp
     nonce: bytes
-    def __init__(self, treatment_id: _Optional[str] = ..., step_index: _Optional[int] = ..., patient: _Optional[str] = ..., action: _Optional[_Union[Action, str]] = ..., remedy: _Optional[str] = ..., params: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., undo_ref: _Optional[str] = ..., issued_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., nonce: _Optional[bytes] = ...) -> None: ...
+    session_id: str
+    def __init__(self, treatment_id: _Optional[str] = ..., step_index: _Optional[int] = ..., patient: _Optional[str] = ..., action: _Optional[_Union[Action, str]] = ..., remedy: _Optional[str] = ..., params: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., undo_ref: _Optional[str] = ..., issued_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., expires_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., nonce: _Optional[bytes] = ..., session_id: _Optional[str] = ...) -> None: ...
 
 class SignedEnvelope(_message.Message):
     __slots__ = ("payload", "key_id", "signature", "algorithm")

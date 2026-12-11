@@ -48,7 +48,7 @@ from ._treat import rejected
 log = logging.getLogger("heals")
 
 #: The probe protocol version this link speaks.
-PROTOCOL_VERSION = "1.2"
+PROTOCOL_VERSION = "1.3"
 
 #: How long a healer has to answer Hello.
 WELCOME_TIMEOUT = 30.0
@@ -86,7 +86,7 @@ class Link:
         tls: ssl.SSLContext | None = None,
         server_name: str | None = None,
         remedies: Callable[[], Sequence[pb.RemedyDescriptor]] = list,
-        treat: Callable[[pb.SignedEnvelope], pb.TreatmentResult] | None = None,
+        treat: Callable[[pb.SignedEnvelope, str], pb.TreatmentResult] | None = None,
         max_buffer: int = 1000,
         flush_every: float = 0.5,
         min_backoff: float = 0.5,
@@ -231,7 +231,7 @@ class Link:
         treatments: set[asyncio.Task[None]] = set()
         tasks = [
             asyncio.create_task(self._send(call, out)),
-            asyncio.create_task(self._read(call, out, treatments)),
+            asyncio.create_task(self._read(call, out, treatments, welcome.session_id)),
             asyncio.create_task(self._tick(welcome, out)),
         ]
         try:
@@ -254,6 +254,7 @@ class Link:
         call: _Call,
         out: asyncio.Queue[pb.ProbeMessage],
         treatments: set[asyncio.Task[None]],
+        session: str,
     ) -> None:
         while (msg := await call.recv_message()) is not None:
             kind = msg.WhichOneof("body")
@@ -266,7 +267,7 @@ class Link:
                     busy = rejected(envelope, None, adm.Reason.RATE_LIMITED)
                     await out.put(pb.ProbeMessage(treatment_result=busy))
                     continue
-                task = asyncio.create_task(self._treatment(envelope, out))
+                task = asyncio.create_task(self._treatment(envelope, session, out))
                 treatments.add(task)
                 task.add_done_callback(treatments.discard)
 
@@ -297,16 +298,17 @@ class Link:
             return True
 
     async def _treatment(
-        self, envelope: pb.SignedEnvelope, out: asyncio.Queue[pb.ProbeMessage]
+        self, envelope: pb.SignedEnvelope, session: str, out: asyncio.Queue[pb.ProbeMessage]
     ) -> None:
-        """Runs one treatment in its own thread, which holds its in-flight
-        slot until it returns (a cancelled session does not free it)."""
+        """Runs one treatment, which arrived on `session` (Welcome's), in its
+        own thread, which holds its in-flight slot until it returns (a
+        cancelled session does not free it)."""
         loop = asyncio.get_running_loop()
         done: asyncio.Future[pb.TreatmentResult] = loop.create_future()
 
         def work() -> None:
             try:
-                result = self._treat_one(envelope)
+                result = self._treat_one(envelope, session)
             except Exception as err:  # noqa: BLE001 - reported, never raised
                 log.warning("heals: treatment failed: %s", err)
                 result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
@@ -319,12 +321,12 @@ class Link:
         threading.Thread(target=work, daemon=True, name="heals-treatment").start()
         await out.put(pb.ProbeMessage(treatment_result=await done))
 
-    def _treat_one(self, envelope: pb.SignedEnvelope) -> pb.TreatmentResult:
+    def _treat_one(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
         if self._treat is None:
             return pb.TreatmentResult(
                 outcome=pb.OUTCOME_REJECTED, reject_reason=pb.REJECT_REASON_UNKNOWN_REMEDY
             )
-        return self._treat(envelope)
+        return self._treat(envelope, session)
 
     async def _flush(self, out: asyncio.Queue[pb.ProbeMessage], max_batch: int) -> None:
         while True:

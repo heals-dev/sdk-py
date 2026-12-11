@@ -86,7 +86,7 @@ def test_hello_carries_remedies_and_signals_are_acked(serve, started) -> None:
     hello = s.healer.next("hello").hello
     assert hello.patient == "payments"
     assert hello.probe_kind == "sdk-py"
-    assert hello.protocol_version == "1.2"
+    assert hello.protocol_version == "1.3"
     assert [r.name for r in hello.remedies] == ["bump"]
     assert hello.remedies[0].reversibility == pb.REVERSIBILITY_REVERSIBLE
 
@@ -270,48 +270,52 @@ def test_each_refusal_in_order_and_nothing_runs(signer) -> None:
         (signer.sign(action=pb.ACTION_UNSPECIFIED), pb.REJECT_REASON_INVALID_PARAMS),
     ]
     for env, want in cases:
-        result = ex.handle(env)
+        result = ex.handle(env, "s-1")
         assert (result.outcome, result.reject_reason) == (pb.OUTCOME_REJECTED, want)
-    assert ex.handle(signer.sign(nonce=nonce)).outcome == pb.OUTCOME_APPLIED
-    assert ex.handle(signer.sign(nonce=nonce)).reject_reason == pb.REJECT_REASON_REPLAY
+    assert ex.handle(signer.sign(nonce=nonce), "s-1").outcome == pb.OUTCOME_APPLIED
+    assert ex.handle(signer.sign(nonce=nonce), "s-1").reject_reason == pb.REJECT_REASON_REPLAY
     ex.set_kill_switch(True)
-    assert ex.handle(signer.sign()).reject_reason == pb.REJECT_REASON_KILL_SWITCH
+    assert ex.handle(signer.sign(), "s-1").reject_reason == pb.REJECT_REASON_KILL_SWITCH
     ex.set_kill_switch(False)
     assert tally.count == 1
 
     garbage = pb.SignedEnvelope(payload=b"\xff\xff", key_id="healer-1", algorithm="ml-dsa-87")
-    result = ex.handle(garbage)
+    result = ex.handle(garbage, "s-1")
     assert (result.reject_reason, result.treatment_id) == (pb.REJECT_REASON_BAD_SIGNATURE, "")
 
 
 def test_rate_limit(signer) -> None:
     ex, _, _ = executor_for(signer, per_minute=2)
     for _ in range(2):
-        assert ex.handle(signer.sign()).outcome == pb.OUTCOME_APPLIED
-    assert ex.handle(signer.sign()).reject_reason == pb.REJECT_REASON_RATE_LIMITED
+        assert ex.handle(signer.sign(), "s-1").outcome == pb.OUTCOME_APPLIED
+    assert ex.handle(signer.sign(), "s-1").reject_reason == pb.REJECT_REASON_RATE_LIMITED
 
 
 def test_failures_are_reported_and_the_probe_carries_on(signer) -> None:
     ex, tally, _ = executor_for(signer)
-    boom = ex.handle(signer.sign(remedy="boom"))
+    boom = ex.handle(signer.sign(remedy="boom"), "s-1")
     assert (boom.outcome, boom.detail) == (pb.OUTCOME_FAILED, "RuntimeError: remedy blew up")
-    hang = ex.handle(signer.sign(remedy="hang"))
+    hang = ex.handle(signer.sign(remedy="hang"), "s-1")
     assert (hang.outcome, hang.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
-    assert ex.handle(signer.sign()).outcome == pb.OUTCOME_APPLIED
+    assert ex.handle(signer.sign(), "s-1").outcome == pb.OUTCOME_APPLIED
     assert tally.count == 1
 
 
 def test_forward_only_and_async_remedies(signer) -> None:
     ex, tally, _ = executor_for(signer)
-    r = ex.handle(signer.sign(remedy="restart"))
+    r = ex.handle(signer.sign(remedy="restart"), "s-1")
     assert r.outcome == pb.OUTCOME_APPLIED
-    undo = ex.handle(signer.sign(remedy="restart", action=pb.ACTION_ROLLBACK, undo_ref=r.undo_ref))
+    undo = ex.handle(
+        signer.sign(remedy="restart", action=pb.ACTION_ROLLBACK, undo_ref=r.undo_ref), "s-1"
+    )
     assert (undo.outcome, undo.detail) == (pb.OUTCOME_FAILED, "forward_only")
 
-    a = ex.handle(signer.sign(remedy="abump", params={"by": 2}))
+    a = ex.handle(signer.sign(remedy="abump", params={"by": 2}), "s-1")
     assert a.outcome == pb.OUTCOME_APPLIED
     assert tally.count == 2
-    wrong = ex.handle(signer.sign(remedy="bump", action=pb.ACTION_ROLLBACK, undo_ref=a.undo_ref))
+    wrong = ex.handle(
+        signer.sign(remedy="bump", action=pb.ACTION_ROLLBACK, undo_ref=a.undo_ref), "s-1"
+    )
     assert wrong.reject_reason == pb.REJECT_REASON_INVALID_PARAMS
 
 
@@ -424,7 +428,7 @@ def test_a_remedy_past_its_deadline_is_never_started(signer, monkeypatch) -> Non
     ex = Executor(
         patient="payments", keys=adm.read_pinned([signer.path]), remedies=remedies, timeout=0.2
     )
-    result = ex.handle(signer.sign())
+    result = ex.handle(signer.sign(), "s-1")
     assert (result.outcome, result.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
     late[0].join()
     assert not ran.is_set()
@@ -451,7 +455,7 @@ def test_an_async_remedy_is_cancelled_at_its_deadline(signer) -> None:
     ex = Executor(
         patient="payments", keys=adm.read_pinned([signer.path]), remedies=remedies, timeout=0.2
     )
-    result = ex.handle(signer.sign(remedy="slow"))
+    result = ex.handle(signer.sign(remedy="slow"), "s-1")
     assert (result.outcome, result.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
     assert cancelled.wait(2)
 
@@ -474,8 +478,8 @@ def test_overrunning_sync_remedies_are_bounded(signer) -> None:
         max_overrunning=1,
         per_minute=50,
     )
-    assert ex.handle(signer.sign(remedy="hang")).detail == "deadline exceeded"
-    blocked = ex.handle(signer.sign(remedy="hang"))
+    assert ex.handle(signer.sign(remedy="hang"), "s-1").detail == "deadline exceeded"
+    blocked = ex.handle(signer.sign(remedy="hang"), "s-1")
     assert (blocked.outcome, blocked.detail) == (
         pb.OUTCOME_FAILED,
         "earlier remedies still running past their deadline",
@@ -534,9 +538,31 @@ def test_no_replay_after_a_restart(signer) -> None:
     env = signer.sign(issued=issued)
     first, tally, _ = executor_for(signer)
     first._started = issued - timedelta(minutes=1)  # running before the step
-    assert first.handle(env).outcome == pb.OUTCOME_APPLIED
+    assert first.handle(env, "s-1").outcome == pb.OUTCOME_APPLIED
     restarted, _, _ = executor_for(signer)
-    assert restarted.handle(env).reject_reason == pb.REJECT_REASON_EXPIRED
+    assert restarted.handle(env, "s-1").reject_reason == pb.REJECT_REASON_EXPIRED
+    assert tally.count == 1
+
+
+def test_a_step_runs_only_on_the_session_it_was_issued_for(signer) -> None:
+    # Protocol 1.3: another session, none, or a probe without one is a replay.
+    ex, tally, _ = executor_for(signer)
+    for step_session, link_session in (("s-0", "s-1"), ("", "s-1"), ("s-1", "")):
+        env = signer.sign(session_id=step_session)
+        assert ex.handle(env, link_session).reject_reason == pb.REJECT_REASON_REPLAY
+    assert tally.count == 0
+
+
+def test_a_future_dated_step_cant_run_again_after_a_restart(signer) -> None:
+    # The audit's case: issued ahead of the probe clock (allowed up to 30 s),
+    # so a nonce store started after the first run is older than the step and
+    # the restart bound alone would admit it again. The new session refuses it.
+    now = datetime.now(UTC)
+    env = signer.sign(issued=now + timedelta(seconds=20), expires=now + timedelta(seconds=80))
+    first, tally, _ = executor_for(signer)
+    assert first.handle(env, "s-1").outcome == pb.OUTCOME_APPLIED
+    restarted, _, _ = executor_for(signer)
+    assert restarted.handle(env, "s-after-restart").reject_reason == pb.REJECT_REASON_REPLAY
     assert tally.count == 1
 
 
@@ -546,7 +572,7 @@ def test_steps_valid_too_long_or_from_the_future_are_expired(signer) -> None:
     too_long = signer.sign(expires=now + timedelta(minutes=10))
     future = signer.sign(issued=now + timedelta(minutes=2), expires=now + timedelta(minutes=3))
     for env in (too_long, future):
-        assert ex.handle(env).reject_reason == pb.REJECT_REASON_EXPIRED
+        assert ex.handle(env, "s-1").reject_reason == pb.REJECT_REASON_EXPIRED
     assert tally.count == 0
 
 
@@ -554,7 +580,7 @@ def test_a_step_without_issued_at_is_expired(signer) -> None:
     ex, _, _ = executor_for(signer)
     step = signer.step()
     step.ClearField("issued_at")
-    assert ex.handle(signer.envelope(step)).reject_reason == pb.REJECT_REASON_EXPIRED
+    assert ex.handle(signer.envelope(step), "s-1").reject_reason == pb.REJECT_REASON_EXPIRED
 
 
 def test_an_undo_is_used_up_when_its_rollback_starts(signer) -> None:
@@ -577,13 +603,13 @@ def test_an_undo_is_used_up_when_its_rollback_starts(signer) -> None:
         timeout=0.1,
         per_minute=50,
     )
-    applied = ex.handle(signer.sign(remedy="bump"))
+    applied = ex.handle(signer.sign(remedy="bump"), "s-1")
     assert applied.outcome == pb.OUTCOME_APPLIED
     undo = signer.sign(remedy="bump", action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
-    first = ex.handle(undo)
+    first = ex.handle(undo, "s-1")
     assert (first.outcome, first.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
     again = signer.sign(remedy="bump", action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
-    second = ex.handle(again)
+    second = ex.handle(again, "s-1")
     assert second.outcome == pb.OUTCOME_REJECTED
     assert second.reject_reason == adm.Reason.INVALID_PARAMS.wire()
     release.set()
@@ -616,7 +642,9 @@ def test_a_hung_validate_fails_the_step_and_never_blocks_the_kill_switch(signer)
         per_minute=50,
     )
     box: dict[str, Any] = {}
-    worker = threading.Thread(target=lambda: box.update(r=ex.handle(signer.sign(remedy="bump"))))
+    worker = threading.Thread(
+        target=lambda: box.update(r=ex.handle(signer.sign(remedy="bump"), "s-1"))
+    )
     worker.start()
     assert entered.wait(2)
     t0 = time.monotonic()
@@ -626,7 +654,7 @@ def test_a_hung_validate_fails_the_step_and_never_blocks_the_kill_switch(signer)
     assert not worker.is_alive()
     assert box["r"].outcome == pb.OUTCOME_REJECTED
     assert box["r"].reject_reason == adm.Reason.INVALID_PARAMS.wire()
-    killed = ex.handle(signer.sign(remedy="bump"))
+    killed = ex.handle(signer.sign(remedy="bump"), "s-1")
     assert killed.reject_reason == adm.Reason.KILL_SWITCH.wire()
     release.set()
     wait_until(lambda: ex._running == 0)

@@ -89,8 +89,10 @@ class Executor:
         else:
             self._kill.clear()
 
-    def handle(self, envelope: pb.SignedEnvelope) -> pb.TreatmentResult:
-        """Admits and runs one step; always answers with a result."""
+    def handle(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
+        """Admits and runs one step that arrived on the link session `session`
+        (Welcome's; a step issued for any other session is a replay). Always
+        answers with a result."""
         with self._lock:
             now = self._now()
             self._prune(now)
@@ -113,6 +115,7 @@ class Executor:
                     validate=validate,
                     allowed_algorithms=self._allowed,
                     store_started_at=self._started,
+                    session_id=session,
                 ),
             )
             if reason is not None or step is None:
