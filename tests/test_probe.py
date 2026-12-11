@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,8 @@ from cryptography.hazmat.primitives.asymmetric import mldsa
 
 import heals
 from heals import _admission as adm
+from heals import _treat as heals_treat
+from heals._link import Link
 from heals._pb import probe_pb2 as pb
 from heals._treat import Executor
 
@@ -321,7 +324,7 @@ def test_config_and_remedy_checks(tmp_path: Path) -> None:
     bad = tmp_path / "bad.json"
     bad.write_text("{}")
     with pytest.raises(heals.HealsError, match="healer keys"):
-        heals.Probe(heals.Config(patient="p", healer="x", healer_keys=[bad]))
+        heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1", healer_keys=[bad]))
 
     p = heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1"))
     for remedy, msg in [
@@ -358,8 +361,167 @@ def test_signal_checks() -> None:
     assert p.status().buffered == 1
 
 
-def test_client_tls(tmp_path: Path) -> None:
-    for name in ("c.pem", "k.pem", "ca.pem"):
-        (tmp_path / name).write_bytes(b"-----BEGIN CERTIFICATE-----\n")
-    creds = heals.client_tls(tmp_path / "c.pem", tmp_path / "k.pem", tmp_path / "ca.pem")
-    assert creds is not None
+# ---- Bounds: treatments in flight, deadlines, the outbound queue ------------
+
+
+def test_treatments_in_flight_are_bounded(serve, started, signer) -> None:
+    s = serve("ack")
+    release = threading.Event()
+    p = heals.Probe(
+        heals.Config(
+            patient="payments",
+            healer=s.addr,
+            healer_keys=[signer.path],
+            remedy_timeout=5,
+            max_treatments_in_flight=2,
+            max_treatments_per_minute=50,
+        )
+    )
+    p.remedy(
+        heals.Remedy(
+            name="bump",
+            description="Waits to be released.",
+            apply=lambda _p: release.wait(5),
+            reversibility=heals.Reversibility.FORWARD_ONLY,
+        )
+    )
+    started(p)
+    wait_until(lambda: p.status().state == "ready")
+    for i in range(3):
+        step = signer.sign(treatment_id=f"t{i}")
+        s.healer.send(pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=step)))
+    busy = s.healer.results.get(timeout=5)
+    assert (busy.treatment_id, busy.outcome, busy.reject_reason) == (
+        "t2",
+        pb.OUTCOME_REJECTED,
+        pb.REJECT_REASON_RATE_LIMITED,
+    )
+    assert p._link.stats().treating == 2
+    release.set()
+    done = {s.healer.results.get(timeout=5).treatment_id for _ in range(2)}
+    assert done == {"t0", "t1"}
+    wait_until(lambda: p._link.stats().treating == 0)
+
+
+def test_a_remedy_past_its_deadline_is_never_started(signer, monkeypatch) -> None:
+    ran = threading.Event()
+    late: list[threading.Timer] = []
+
+    def slow_spawn(work) -> None:  # the thread gets going only after the deadline
+        timer = threading.Timer(0.5, work)
+        late.append(timer)
+        timer.start()
+
+    monkeypatch.setattr(heals_treat, "_spawn", slow_spawn)
+    remedies = {
+        "bump": heals.Remedy(
+            name="bump",
+            description="d",
+            apply=lambda _p: ran.set(),
+            reversibility=heals.Reversibility.FORWARD_ONLY,
+        )
+    }
+    ex = Executor(
+        patient="payments", keys=adm.read_pinned([signer.path]), remedies=remedies, timeout=0.2
+    )
+    result = ex.handle(signer.sign())
+    assert (result.outcome, result.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
+    late[0].join()
+    assert not ran.is_set()
+
+
+def test_an_async_remedy_is_cancelled_at_its_deadline(signer) -> None:
+    cancelled = threading.Event()
+
+    async def slow(_p: heals.Params) -> None:
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    remedies = {
+        "slow": heals.Remedy(
+            name="slow",
+            description="d",
+            apply=slow,
+            reversibility=heals.Reversibility.FORWARD_ONLY,
+        )
+    }
+    ex = Executor(
+        patient="payments", keys=adm.read_pinned([signer.path]), remedies=remedies, timeout=0.2
+    )
+    result = ex.handle(signer.sign(remedy="slow"))
+    assert (result.outcome, result.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
+    assert cancelled.wait(2)
+
+
+def test_overrunning_sync_remedies_are_bounded(signer) -> None:
+    release = threading.Event()
+    remedies = {
+        "hang": heals.Remedy(
+            name="hang",
+            description="d",
+            apply=lambda _p: release.wait(5),
+            reversibility=heals.Reversibility.FORWARD_ONLY,
+        )
+    }
+    ex = Executor(
+        patient="payments",
+        keys=adm.read_pinned([signer.path]),
+        remedies=remedies,
+        timeout=0.1,
+        max_overrunning=1,
+        per_minute=50,
+    )
+    assert ex.handle(signer.sign(remedy="hang")).detail == "deadline exceeded"
+    blocked = ex.handle(signer.sign(remedy="hang"))
+    assert (blocked.outcome, blocked.detail) == (
+        pb.OUTCOME_FAILED,
+        "earlier remedies still running past their deadline",
+    )
+    release.set()
+    wait_until(lambda: ex._running == 0)
+
+
+def test_the_outbound_queue_is_bounded() -> None:
+    """A healer that stops reading: the queue to it stays at its bound, the
+    buffer at max_buffer, and the overflow is counted as dropped."""
+
+    class Stuck:
+        async def send_message(self, _msg) -> None:
+            await asyncio.Event().wait()
+
+        async def recv_message(self):
+            await asyncio.Event().wait()
+
+    link = Link(
+        addr="127.0.0.1:1",
+        patient="payments",
+        probe_kind="sdk-py",
+        probe_version="0",
+        max_buffer=50,
+        flush_every=0.01,
+        max_outbound=8,
+    )
+    link._acks = True
+    welcome = pb.Welcome(session_id="s", max_batch_size=1, heartbeat_seconds=1)
+
+    async def go() -> int:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue(link.max_outbound)
+        serve = asyncio.create_task(link._serve(Stuck(), welcome, out))  # type: ignore[arg-type]
+        for i in range(2000):
+            link.enqueue(pb.Signal(id=str(i)))
+            if i % 100 == 0:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        size = out.qsize()
+        serve.cancel()
+        await asyncio.gather(serve, return_exceptions=True)
+        return size
+
+    assert asyncio.run(go()) == 8
+    stats = link.stats()
+    assert stats.buffered <= 50
+    assert stats.pending <= link.max_pending
+    assert stats.dropped > 1000

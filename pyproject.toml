@@ -3,9 +3,9 @@ name = "heals"
 version = "0.1.0"
 description = "The heals probe for Python services: register remedies, report what goes wrong, and run signed treatments from the heals healer."
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.15"
 dependencies = [
-  "grpcio>=1.86.0",
+  "grpclib>=0.4.9",
   "protobuf>=7.37.0",
   "cryptography>=51.0.1",
 ]
@@ -20,7 +20,6 @@ Source = "https://github.com/heals-dev/sdk-py"
 
 [dependency-groups]
 dev = [
-  "grpcio-tools==1.86.0",
   "pytest>=8",
   "pytest-cov>=6",
   "ruff>=0.14",
@@ -35,7 +34,7 @@ build-backend = "uv_build"
 
 [tool.ruff]
 line-length = 100
-target-version = "py313"
+target-version = "py315"
 extend-exclude = ["src/heals/_pb"]
 
 [tool.ruff.lint]
@@ -48,16 +47,12 @@ ignore = ["PLR0913", "PLR2004", "TRY003", "PLR0911", "ANN401"]
 
 [tool.mypy]
 strict = true
-python_version = "3.13"
+python_version = "3.15"
 files = ["src/heals"]
 
 [[tool.mypy.overrides]]
 module = ["heals._pb.*"]
 ignore_errors = true
-
-[[tool.mypy.overrides]]
-module = ["grpc", "grpc.*"]
-ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -22,8 +22,9 @@ first::
     probe.start()
     probe.crash("consumer", "payments", err)
 
-The probe dials out to the healer (the service opens no port), streams
-signals with delivery acknowledgements, and runs a treatment step only after
+The probe dials out to the healer (the service opens no port) over gRPC
+(grpclib) with mutual TLS 1.3 and ML-KEM-1024 key exchange, streams signals
+with delivery acknowledgements, and runs a treatment step only after
 the admission checks every heals probe runs, in the same order: a valid
 signature from a pinned healer key, this patient, not expired, not
 replayed, a registered remedy, the kill switch off, within the rate limit,
@@ -33,6 +34,7 @@ and the remedy's own validation.
 from __future__ import annotations
 
 import secrets
+import ssl
 import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -40,16 +42,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-import grpc
 from google.protobuf.struct_pb2 import Struct
 from google.protobuf.timestamp_pb2 import Timestamp
 
-from . import _admission
+from . import _admission, _tls
 from ._fingerprint import fingerprint
 from ._link import PROTOCOL_VERSION, Link
 from ._pb import probe_pb2 as pb
 from ._treat import Executor
-from ._types import BlastRadius, Domain, Params, Remedy, Reversibility, Signal
+from ._types import BlastRadius, Domain, HealsError, Params, Remedy, Reversibility, Signal
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -74,18 +75,15 @@ VERSION = "0.1.0"
 _SEVERITIES = ("debug", "info", "warning", "error", "critical")
 
 
-class HealsError(Exception):
-    """A misuse of the probe: bad config, a bad remedy, a bad signal."""
-
-
 @dataclass
 class Config:
     """How the probe reaches the healer and what it allows."""
 
     patient: str  # the service's patient name
     healer: str  # host:port of the healer
-    #: Mutual TLS (client_tls); None means plaintext, which the healer accepts only on loopback.
-    credentials: grpc.ChannelCredentials | None = None
+    #: Mutual TLS from client_tls. None means plaintext, allowed only to a
+    #: healer on loopback (localhost, 127.0.0.0/8, ::1).
+    credentials: ssl.SSLContext | None = None
     #: The name in the healer's certificate, when ``healer`` is an IP address.
     server_name: str | None = None
     #: Public key files of the healer to pin; without them no treatment runs.
@@ -95,6 +93,8 @@ class Config:
     kill_switch: bool = False  # start with treatments refused
     max_treatments_per_minute: int = 6
     remedy_timeout: float = 10.0  # seconds, for one remedy
+    #: Treatments running or waiting at once; more are refused as rate_limited.
+    max_treatments_in_flight: int = 4
     # Link tuning.
     flush_every: float = 0.5
     max_buffer: int = 1000
@@ -120,6 +120,13 @@ class Probe:
         if not config.patient or not config.healer:
             msg = "heals: Config.patient and Config.healer are required"
             raise HealsError(msg)
+        host, _ = _tls.split_addr(config.healer)
+        if config.credentials is None and not _tls.is_loopback(host):
+            msg = (
+                f"heals: plaintext to {config.healer} refused; use client_tls, "
+                "or a healer on loopback (localhost, 127.0.0.0/8, ::1)"
+            )
+            raise HealsError(msg)
         self._cfg = config
         try:
             self._keys = _admission.read_pinned(config.healer_keys)
@@ -137,7 +144,7 @@ class Probe:
             patient=config.patient,
             probe_kind="sdk-py",
             probe_version=VERSION,
-            credentials=config.credentials,
+            tls=config.credentials,
             server_name=config.server_name,
             remedies=self._descriptors,
             treat=self._treat,
@@ -146,6 +153,7 @@ class Probe:
             min_backoff=config.min_backoff,
             max_backoff=config.max_backoff,
             max_pending=config.max_pending,
+            max_in_flight=config.max_treatments_in_flight,
         )
 
     def remedy(self, remedy: Remedy) -> None:
@@ -275,13 +283,10 @@ class Probe:
         return executor.handle(envelope)
 
 
-def client_tls(cert_file: str | Path, key_file: str | Path, ca_file: str | Path) -> Any:
-    """Mutual TLS credentials: this probe's certificate and key, and the CA
-    that pins the healer. gRPC negotiates TLS 1.3 with the heals healer, which
-    accepts nothing older; the key exchange is what gRPC's TLS library offers
-    that the healer accepts (P-384)."""
-    return grpc.ssl_channel_credentials(
-        root_certificates=Path(ca_file).read_bytes(),
-        private_key=Path(key_file).read_bytes(),
-        certificate_chain=Path(cert_file).read_bytes(),
-    )
+def client_tls(cert_file: str | Path, key_file: str | Path, ca_file: str | Path) -> ssl.SSLContext:
+    """Mutual TLS to the healer: this probe's certificate and key, and the CA
+    that pins the healer. TLS 1.3 only, AES-256-GCM, and ML-KEM-1024 key
+    exchange only (the P-384 + ML-KEM-1024 hybrid, then pure ML-KEM-1024):
+    CNSA 2.0. Raises HealsError when this Python can't offer that (it needs
+    Python 3.15+ with OpenSSL 3.5+); it never falls back to P-384."""
+    return _tls.client_context(cert_file, key_file, ca_file)

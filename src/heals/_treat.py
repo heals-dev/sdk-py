@@ -1,4 +1,13 @@
-"""Admits and runs signed treatment steps, one at a time."""
+"""Admits and runs signed treatment steps, one at a time.
+
+Each remedy has a deadline (Config.remedy_timeout). A remedy is never started
+once its deadline has passed. An async remedy is cancelled at its deadline. A
+sync remedy can't be: Python can't stop a running thread, so one that
+overruns is reported FAILED "deadline exceeded" and keeps its thread until it
+returns. At most ``max_overrunning`` such threads are left behind; while that
+many are still running, further remedies fail without starting. Prefer async
+remedies for anything that might hang.
+"""
 
 from __future__ import annotations
 
@@ -9,8 +18,6 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -35,8 +42,7 @@ class Executor:
     """The probe's side of treatments: admission, then the remedy with a deadline.
 
     A remedy that raises or overruns its deadline is reported as failed and
-    never takes the service down. Python can't stop a running thread, so an
-    overrunning remedy keeps its worker thread until it returns.
+    never takes the service down (see the module notes on deadlines).
     """
 
     def __init__(
@@ -50,6 +56,7 @@ class Executor:
         timeout: float = 10.0,
         allowed: tuple[str, ...] = adm.DEFAULT_ALLOWED,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        max_overrunning: int = 4,
     ) -> None:
         self._patient = patient
         self._keys = keys
@@ -63,7 +70,9 @@ class Executor:
         self._nonces: dict[bytes, datetime] = {}
         self._recent: list[datetime] = []
         self._undo: dict[str, _Undo] = {}
-        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="heals-remedy")
+        self._max_overrunning = max_overrunning if max_overrunning > 0 else 4
+        self._running = 0  # remedy threads alive, under _run_lock
+        self._run_lock = threading.Lock()
 
     def set_kill_switch(self, on: bool) -> None:
         with self._lock:
@@ -96,7 +105,7 @@ class Executor:
             )
             if reason is not None or step is None:
                 log.warning("heals: treatment refused: %s", reason)
-                return _rejected(envelope, step, reason or adm.Reason.BAD_SIGNATURE)
+                return rejected(envelope, step, reason or adm.Reason.BAD_SIGNATURE)
             self._nonces[step.nonce] = step.expires_at.ToDatetime(tzinfo=UTC) + adm.SKEW
             self._recent.append(now)
             result = self._run(step, params)
@@ -114,7 +123,7 @@ class Executor:
         remedy = self._remedies[step.remedy]
         if step.action == pb.ACTION_APPLY:
             if remedy.validate is not None:
-                self._call(remedy.validate, params)
+                self._call(remedy.validate, params, self._timeout)
             return
         if step.action == pb.ACTION_ROLLBACK:
             undo = self._undo.get(step.undo_ref)
@@ -136,14 +145,15 @@ class Executor:
                 result.outcome, result.detail = pb.OUTCOME_FAILED, "forward_only"
             else:
                 rollback = remedy.rollback
-                err, _ = self._deadline(lambda: self._call(rollback, self._undo[ref].undo))
+                undo_value = self._undo[ref].undo
+                err, _ = self._deadline(lambda left: self._call(rollback, undo_value, left))
                 if err is None:
                     result.outcome = pb.OUTCOME_ROLLED_BACK
                     del self._undo[ref]
                 else:
                     result.outcome, result.detail = pb.OUTCOME_FAILED, err
         else:
-            err, undo = self._deadline(lambda: self._call(remedy.apply, params))
+            err, undo = self._deadline(lambda left: self._call(remedy.apply, params, left))
             if err is None:
                 ref = secrets.token_hex(16)
                 self._undo[ref] = _Undo(remedy=step.remedy, undo=undo)
@@ -153,23 +163,47 @@ class Executor:
         result.duration_ms = int((time.monotonic() - started) * 1000)
         return result
 
-    def _deadline(self, fn: Callable[[], Any]) -> tuple[str | None, Any]:
-        """Runs fn in a worker with the deadline: (error text or None, value)."""
-        future = self._pool.submit(fn)
-        try:
-            return None, future.result(timeout=self._timeout)
-        except FutureTimeout:
+    def _deadline(self, fn: Callable[[float], Any]) -> tuple[str | None, Any]:
+        """Runs fn(seconds left) in a thread of its own, within the deadline:
+        (error text or None, value). fn is not started once the deadline has
+        passed."""
+        deadline = time.monotonic() + self._timeout
+        with self._run_lock:
+            if self._running >= self._max_overrunning:
+                return "earlier remedies still running past their deadline", None
+            self._running += 1
+        finished = threading.Event()
+        box: dict[str, Any] = {}
+
+        def work() -> None:
+            try:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    box["err"] = "deadline exceeded before the remedy started"
+                    return
+                box["value"] = fn(left)
+            except TimeoutError:
+                box["err"] = "deadline exceeded"
+            except Exception as err:  # noqa: BLE001 - any failure of a remedy is reported, never raised
+                box["err"] = _short(f"{type(err).__name__}: {err}")
+            finally:
+                with self._run_lock:
+                    self._running -= 1
+                finished.set()
+
+        _spawn(work)
+        if not finished.wait(self._timeout):
             return "deadline exceeded", None
-        except Exception as err:  # noqa: BLE001 - any failure of a remedy is reported, never raised
-            return _short(f"{type(err).__name__}: {err}"), None
+        if "err" in box:
+            return box["err"], None
+        return None, box.get("value")
 
     @staticmethod
-    def _call(fn: Callable[..., Any], arg: Any) -> Any:
-        if inspect.iscoroutinefunction(fn):
-            return asyncio.run(fn(arg))
+    def _call(fn: Callable[..., Any], arg: Any, left: float) -> Any:
+        """Calls a remedy; a coroutine gets the time left and is cancelled then."""
         value = fn(arg)
         if inspect.isawaitable(value):
-            return asyncio.run(_await(value))
+            return asyncio.run(_within(value, left))
         return value
 
     def _prune(self, now: datetime) -> None:
@@ -177,13 +211,21 @@ class Executor:
         self._recent = [t for t in self._recent if now - t < timedelta(minutes=1)]
 
 
-async def _await(value: Any) -> Any:
-    return await value
+async def _within(value: Any, left: float) -> Any:
+    async with asyncio.timeout(left):
+        return await value
 
 
-def _rejected(
+def _spawn(work: Callable[[], None]) -> None:
+    """Starts work in a daemon thread, so a hung remedy never holds the
+    process open at exit."""
+    threading.Thread(target=work, daemon=True, name="heals-remedy").start()
+
+
+def rejected(
     envelope: pb.SignedEnvelope, step: pb.TreatmentStep | None, reason: adm.Reason
 ) -> pb.TreatmentResult:
+    """A REJECTED result, naming the step when the payload can be read."""
     if step is None:
         step = pb.TreatmentStep()
         try:

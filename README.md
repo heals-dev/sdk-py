@@ -41,42 +41,56 @@ Install (not published yet; the name `heals` is reserved for it):
 uv add heals        # or: pip install heals
 ```
 
-Python 3.13 or later. Dependencies: grpcio, protobuf, cryptography.
+Python 3.15 or later, built with OpenSSL 3.5 or later. Dependencies:
+grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
 
 ## What the probe does
 
-- **Dials out.** The service opens no port. Mutual TLS with `client_tls`;
-  without credentials the link is plaintext, which the healer accepts only on
-  loopback.
+- **Dials out.** The service opens no port. The link is gRPC over HTTP/2
+  (grpclib on asyncio, in the probe's own thread) with the standard `ssl`
+  module.
+- **TLS is CNSA 2.0.** `client_tls` gives mutual TLS 1.3 with
+  AES-256-GCM, pinned to your CA, and offers only ML-KEM-1024 key exchange:
+  the hybrid P-384 + ML-KEM-1024 group first, then pure ML-KEM-1024. It never
+  falls back to a classical group: a healer that offers neither is refused,
+  and a Python or OpenSSL that can't set these groups makes `client_tls` raise
+  `HealsError` instead of building a weaker context. Set `server_name` when
+  `healer` is an IP address.
+- **Plaintext only on loopback.** Without `credentials` the healer must be
+  `localhost`, `127.0.0.0/8` or `::1`; any other address is refused when the
+  `Probe` is built.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them (protocol 1.2), then sent again after a reconnect. At most
   64 batches wait; past that the oldest is given up and reported as dropped.
+  Everything for the healer goes through one bounded queue to one sender, so a
+  slow healer holds signals in the bounded buffer (`max_buffer`) rather than
+  growing memory.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only if you add it to `allowed_algorithms`), this patient, not
   expired (30 s of clock skew allowed), not replayed, a registered remedy, the
   kill switch off (`probe.set_kill_switch`), within the rate limit (6 a minute),
   and the remedy's own `validate`.
-- **A remedy runs with a deadline** (10 s by default) in a worker thread. A
+- **Treatments in flight are bounded** (`max_treatments_in_flight`, 4 by
+  default); a request beyond that is answered REJECTED `rate_limited` at once.
+  Steps run one at a time.
+- **A remedy runs with a deadline** (10 s by default) in a thread of its own. A
   remedy that raises or overruns is reported to the healer as failed; it never
-  takes the service down. Undo data stays here; the healer only holds an opaque
+  takes the service down. A remedy is never started once its deadline has
+  passed, and a coroutine remedy is cancelled at its deadline. Undo data stays here; the healer only holds an opaque
   reference, which works once.
 - **Params arrive as JSON:** string keys, strings, booleans, numbers as `float`.
-- Remedies may be plain functions or coroutine functions.
+- Remedies may be plain functions or coroutine functions. Prefer coroutines
+  for anything that might hang: they can be cancelled, threads can't.
 
 Without `healer_keys` the probe reports signals but runs nothing.
 
 ## Known limits
 
-- **TLS key exchange.** grpcio brings its own TLS library (BoringSSL), whose
-  key-exchange groups can't be configured from Python and don't include the
-  hybrid P-384 + ML-KEM-1024 group heals prefers. Against the heals healer,
-  which offers only that hybrid group and P-384, the link is expected to
-  negotiate TLS 1.3 with P-384 (classical). Signatures on treatments are still
-  ML-DSA-87.
-- **An overrunning remedy keeps its thread.** Python can't stop a running
+- **An overrunning sync remedy keeps its thread.** Python can't stop a running
   thread; the probe reports the remedy as failed at its deadline and moves on,
-  but the thread runs until the remedy returns. Four remedies can run at once.
+  but the thread runs until the remedy returns. While four such threads are
+  still running, further remedies fail without starting.
 - **Pending batches live in memory**, so a restart of the service loses those
   not yet acknowledged.
 
@@ -94,6 +108,7 @@ healer and the runbook the healer needs.
 | `src/heals/__init__.py` | The public API: `Probe`, `Config`, `Remedy`, `Signal`, the enums, `client_tls` |
 | `src/heals/_admission.py` | The admission checks and the healer key files |
 | `src/heals/_link.py` | The probe link: Hello, batches and acknowledgements, heartbeats, reconnects |
+| `src/heals/_tls.py` | The TLS profile (TLS 1.3, AES-256-GCM, ML-KEM-1024) and the loopback rule |
 | `src/heals/_treat.py` | Treatments: admission, then the remedy with a deadline |
 | `src/heals/_pb/` | Code generated from `proto/` by `gen.sh` (committed) |
 | `proto/` | A copy of the heals protocol definition |
@@ -111,4 +126,5 @@ tools/ci.sh          # format, lint, strict types, tests (90% coverage floor), p
 ./gen.sh             # after the protocol changes
 ```
 
-Toolchain: Python 3.15.3 (`.python-version`, `.tool-versions`), uv.
+Toolchain: Python 3.15.3 (`.python-version`, `.tool-versions`), uv, and protoc
+(35.1 or later) for `gen.sh`.

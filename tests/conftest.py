@@ -1,27 +1,28 @@
-"""A fake healer over real gRPC, and signing helpers."""
+"""A fake healer over real gRPC (grpclib), and signing helpers."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import queue
 import secrets
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent import futures
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import grpc
 import pytest
 from cryptography.hazmat.primitives.asymmetric import mldsa
 from google.protobuf.struct_pb2 import Struct
 from google.protobuf.timestamp_pb2 import Timestamp
+from grpclib.server import Server as GrpcServer
 
 from heals._pb import probe_pb2 as pb
-from heals._pb import probe_pb2_grpc as pb_grpc
+from heals._pb.probe_grpc import ProbeLinkBase
 
 
 def wait_until(fn: Callable[[], Any], timeout: float = 5.0) -> Any:
@@ -34,7 +35,7 @@ def wait_until(fn: Callable[[], Any], timeout: float = 5.0) -> Any:
     pytest.fail("condition not met in time")
 
 
-class FakeHealer(pb_grpc.ProbeLinkServicer):
+class FakeHealer(ProbeLinkBase):
     """mode: "ack" acknowledges batches, "silent" doesn't, "refuse" refuses Hello,
     "old" welcomes like a 1.1 healer (no acks), "retry" asks once for a retry."""
 
@@ -42,53 +43,52 @@ class FakeHealer(pb_grpc.ProbeLinkServicer):
         self.mode = mode
         self.got: queue.Queue[pb.ProbeMessage] = queue.Queue()
         self.results: queue.Queue[pb.TreatmentResult] = queue.Queue()
-        self._out: queue.Queue[pb.HealerMessage | None] | None = None
+        self._out: asyncio.Queue[pb.HealerMessage | None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._retried = False
 
-    def Connect(self, request_iterator, context):  # noqa: N802 - gRPC method name
-        out: queue.Queue[pb.HealerMessage | None] = queue.Queue()
-        self._out = out
+    async def Connect(self, stream) -> None:  # noqa: N802 - gRPC method name
+        out: asyncio.Queue[pb.HealerMessage | None] = asyncio.Queue()
+        self._loop, self._out = asyncio.get_running_loop(), out
 
-        def read() -> None:
-            try:
-                for msg in request_iterator:
-                    self._on(msg, out)
-            except grpc.RpcError:
-                pass
-            out.put(None)
+        async def read() -> None:
+            async for msg in stream:
+                self._on(msg, out)
+            out.put_nowait(None)
 
-        threading.Thread(target=read, daemon=True).start()
-        while True:
-            msg = out.get()
-            if msg is None:
-                return
-            yield msg
+        reader = asyncio.create_task(read())
+        try:
+            while (msg := await out.get()) is not None:
+                await stream.send_message(msg)
+        finally:
+            reader.cancel()
 
-    def _on(self, msg: pb.ProbeMessage, out: queue.Queue[pb.HealerMessage | None]) -> None:
+    def _on(self, msg: pb.ProbeMessage, out: asyncio.Queue[pb.HealerMessage | None]) -> None:
         self.got.put(msg)
         kind = msg.WhichOneof("body")
         if kind == "hello":
             if self.mode == "refuse":
-                out.put(pb.HealerMessage(refusal=pb.Refusal(reason="nope", detail="test")))
-                out.put(None)
+                out.put_nowait(pb.HealerMessage(refusal=pb.Refusal(reason="nope", detail="test")))
+                out.put_nowait(None)
                 return
             version = "" if self.mode == "old" else "1.2"
             welcome = pb.Welcome(
                 session_id="s-1", max_batch_size=1, heartbeat_seconds=1, protocol_version=version
             )
-            out.put(pb.HealerMessage(welcome=welcome))
+            out.put_nowait(pb.HealerMessage(welcome=welcome))
         elif kind == "signals" and self.mode in ("ack", "retry"):
             retry = self.mode == "retry" and not self._retried
             self._retried = self._retried or retry
             ack = pb.BatchAck(batch_id=msg.signals.batch_id, retry=retry)
-            out.put(pb.HealerMessage(batch_ack=ack))
+            out.put_nowait(pb.HealerMessage(batch_ack=ack))
         elif kind == "treatment_result":
             self.results.put(msg.treatment_result)
 
     def send(self, msg: pb.HealerMessage) -> None:
         wait_until(lambda: self._out is not None)
+        assert self._loop is not None
         assert self._out is not None
-        self._out.put(msg)
+        self._loop.call_soon_threadsafe(self._out.put_nowait, msg)
 
     def next(self, kind: str, timeout: float = 5.0) -> pb.ProbeMessage:
         deadline = time.monotonic() + timeout
@@ -103,27 +103,51 @@ class FakeHealer(pb_grpc.ProbeLinkServicer):
 
 
 class Server:
-    def __init__(self, healer: FakeHealer, port: int = 0) -> None:
+    """A grpclib server on its own event loop, in a thread of its own."""
+
+    def __init__(
+        self, healer: FakeHealer, port: int = 0, tls: ssl.SSLContext | None = None
+    ) -> None:
         self.healer = healer
-        self.server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
-        pb_grpc.add_ProbeLinkServicer_to_server(healer, self.server)
-        self.port = self.server.add_insecure_port(f"127.0.0.1:{port}")
-        self.server.start()
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.server: GrpcServer | None = None
+        self.stopped = False
+        self.port = self._call(self._start(port, tls))
+
+    def _call(self, coro: Any) -> Any:
+        return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=5)
+
+    async def _start(self, port: int, tls: ssl.SSLContext | None) -> int:
+        self.server = GrpcServer([self.healer])
+        await self.server.start("127.0.0.1", port, ssl=tls)
+        return self.server._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    async def _stop(self) -> None:
+        assert self.server is not None
+        self.server.close()
+        # asyncio's wait_closed waits for every connection: drop the probe's.
+        self.server._server.close_clients()  # type: ignore[union-attr]
+        await self.server.wait_closed()
 
     @property
     def addr(self) -> str:
         return f"127.0.0.1:{self.port}"
 
     def stop(self) -> None:
-        self.server.stop(0).wait()
+        if self.stopped:
+            return
+        self.stopped = True
+        self._call(self._stop())
+        self.loop.call_soon_threadsafe(self.loop.stop)
 
 
 @pytest.fixture
 def serve():
     servers: list[Server] = []
 
-    def start(mode: str = "ack", port: int = 0) -> Server:
-        s = Server(FakeHealer(mode), port)
+    def start(mode: str = "ack", port: int = 0, tls: ssl.SSLContext | None = None) -> Server:
+        s = Server(FakeHealer(mode), port, tls)
         servers.append(s)
         return s
 

@@ -1,9 +1,10 @@
 """One patient's connection to the healer, over the heals probe protocol.
 
-Dial out, Hello, wait for Welcome, then signal batches and heartbeats. A
-bounded buffer holds signals while the healer is unreachable; when it is
-full the oldest are dropped and counted, and the count goes out with the
-next batch.
+The link runs on its own asyncio event loop (in the probe's background
+thread) and speaks gRPC with grpclib over the standard ``ssl`` module: dial
+out, Hello, wait for Welcome, then signal batches and heartbeats. A bounded
+buffer holds signals while the healer is unreachable; when it is full the
+oldest are dropped and counted, and the count goes out with the next batch.
 
 Delivery: a healer that speaks protocol 1.2 says so in Welcome and then
 acknowledges batches. Each batch carries a batch_id and stays pending until
@@ -12,31 +13,47 @@ first; an ack with retry sends the batch again at the next heartbeat. The
 healer ignores signals it already has. Pending batches are bounded: past the
 bound the oldest is given up and reported as dropped. They live in memory.
 
-Treatment requests are handed to ``treat`` in their own thread, and the
-result goes back on the stream.
+Everything for the healer goes through one bounded queue to one sender, so
+a slow healer pushes back on the batching (signals then wait, bounded, in
+the buffer) instead of growing the queue.
+
+Treatment requests run in a thread each, at most ``max_in_flight`` at a
+time; a request beyond that is answered REJECTED rate_limited at once.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
-import queue
 import random
+import ssl
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
-import grpc
 from google.protobuf.timestamp_pb2 import Timestamp
+from grpclib.client import Channel, Stream
+from grpclib.config import Configuration
 
+from . import _admission as adm
 from ._pb import probe_pb2 as pb
-from ._pb import probe_pb2_grpc as pb_grpc
+from ._pb.probe_grpc import ProbeLinkStub
+from ._tls import split_addr
+from ._treat import rejected
 
 log = logging.getLogger("heals")
 
 #: The probe protocol version this link speaks.
 PROTOCOL_VERSION = "1.2"
+
+#: How long a healer has to answer Hello.
+WELCOME_TIMEOUT = 30.0
+
+_Call = Stream[pb.ProbeMessage, pb.HealerMessage]
 
 
 @dataclass(frozen=True)
@@ -49,11 +66,7 @@ class Stats:
     dropped: int
     sent: int
     pending: int  # batches awaiting an ack
-
-
-@dataclass(frozen=True)
-class _Closed:
-    error: Exception | None
+    treating: int  # treatments in flight
 
 
 class _RefusedError(Exception):
@@ -70,7 +83,7 @@ class Link:
         patient: str,
         probe_kind: str,
         probe_version: str,
-        credentials: grpc.ChannelCredentials | None = None,
+        tls: ssl.SSLContext | None = None,
         server_name: str | None = None,
         remedies: Callable[[], Sequence[pb.RemedyDescriptor]] = list,
         treat: Callable[[pb.SignedEnvelope], pb.TreatmentResult] | None = None,
@@ -79,12 +92,15 @@ class Link:
         min_backoff: float = 0.5,
         max_backoff: float = 30.0,
         max_pending: int = 64,
+        max_in_flight: int = 4,
+        max_outbound: int = 16,
     ) -> None:
         self.addr = addr
+        self.host, self.port = split_addr(addr)
         self.patient = patient
         self.probe_kind = probe_kind
         self.probe_version = probe_version
-        self._creds = credentials
+        self._tls = tls
         self._server_name = server_name
         self._remedies = remedies
         self._treat = treat
@@ -93,6 +109,8 @@ class Link:
         self.min_backoff = min_backoff if min_backoff > 0 else 0.5
         self.max_backoff = max_backoff if max_backoff > 0 else 30.0
         self.max_pending = max_pending if max_pending > 0 else 64
+        self.max_in_flight = max_in_flight if max_in_flight > 0 else 4
+        self.max_outbound = max_outbound if max_outbound > 0 else 16
 
         self._lock = threading.Lock()
         self._buf: list[pb.Signal] = []
@@ -104,9 +122,11 @@ class Link:
         self._next_batch = 1
         self._pending: dict[int, pb.SignalBatch] = {}
         self._resend: set[int] = set()
+        self._in_flight = 0
 
     def enqueue(self, signal: pb.Signal) -> None:
-        """Buffers a signal, dropping the oldest when the buffer is full."""
+        """Buffers a signal, dropping the oldest when the buffer is full. Safe
+        from any thread."""
         with self._lock:
             self._buf.append(signal)
             over = len(self._buf) - self.max_buffer
@@ -123,133 +143,181 @@ class Link:
                 dropped=self._dropped,
                 sent=self._sent,
                 pending=len(self._pending),
+                treating=self._in_flight,
             )
 
     def run(self, stop: threading.Event) -> None:
-        """Connects and keeps reconnecting until stop is set."""
+        """Connects and keeps reconnecting until stop is set. Blocks; the probe
+        runs it in a background thread."""
+        asyncio.run(self._run(stop))
+
+    async def _run(self, stop: threading.Event) -> None:
+        stopped = asyncio.Event()
+        watch = asyncio.create_task(_watch(stop, stopped))
         backoff = self.min_backoff
-        while not stop.is_set():
-            outcome = self._run_session(stop)
-            self._set_status("disconnected", "")
-            if stop.is_set():
-                return
-            if outcome == "ready":
-                backoff = self.min_backoff
-            wait = self.max_backoff if outcome == "refused" else backoff
-            log.debug("heals: healer link down, retrying in %.1fs", wait)
-            stop.wait(wait + random.uniform(0, wait / 4))  # noqa: S311 - jitter, not security
-            backoff = min(backoff * 2, self.max_backoff)
+        try:
+            while not stopped.is_set():
+                outcome = await _unless(stopped, self._run_session())
+                self._set_status("disconnected", "")
+                if outcome is None:
+                    return
+                if outcome == "ready":
+                    backoff = self.min_backoff
+                wait = self.max_backoff if outcome == "refused" else backoff
+                log.debug("heals: healer link down, retrying in %.1fs", wait)
+                jitter = random.uniform(0, wait / 4)  # noqa: S311 - jitter, not security
+                await _unless(stopped, asyncio.sleep(wait + jitter))
+                backoff = min(backoff * 2, self.max_backoff)
+        finally:
+            watch.cancel()
 
-    def _channel(self) -> grpc.Channel:
-        options: list[tuple[str, str | int]] = []
-        if self._server_name:
-            options.append(("grpc.ssl_target_name_override", self._server_name))
-        if self._creds is not None:
-            return grpc.secure_channel(self.addr, self._creds, options=options)
-        return grpc.insecure_channel(self.addr, options=options)
+    def _channel(self) -> Channel:
+        config = Configuration(ssl_target_name_override=self._server_name)
+        return Channel(self.host, self.port, ssl=self._tls, config=config)
 
-    def _run_session(self, stop: threading.Event) -> str:
+    async def _run_session(self) -> str:
         """One connection: 'refused', 'ready' (it got that far) or 'failed'."""
         self._set_status("connecting", "")
-        out: queue.Queue[pb.ProbeMessage | None] = queue.Queue()
-        inbox: queue.Queue[pb.HealerMessage | _Closed] = queue.Queue()
         channel = self._channel()
-        call = None
         reached = "failed"
         try:
-            stub = pb_grpc.ProbeLinkStub(channel)  # type: ignore[no-untyped-call]
-            call = stub.Connect(_requests(out))
-            threading.Thread(target=_read, args=(call, inbox), daemon=True).start()
-            hello = pb.Hello(
-                patient=self.patient,
-                probe_kind=self.probe_kind,
-                probe_version=self.probe_version,
-                protocol_version=PROTOCOL_VERSION,
-                remedies=list(self._remedies()),
-            )
-            out.put(pb.ProbeMessage(hello=hello))
-            welcome = self._await_welcome(inbox, stop)
-            if welcome is None:
-                return "failed"
-            reached = "ready"
-            self._set_status("ready", welcome.session_id)
-            with self._lock:
-                self._acks = _acknowledges(welcome.protocol_version)
-            self._resend_pending(out)
-            self._serve(welcome, out, inbox, stop)
+            async with ProbeLinkStub(channel).Connect.open() as call:
+                hello = pb.Hello(
+                    patient=self.patient,
+                    probe_kind=self.probe_kind,
+                    probe_version=self.probe_version,
+                    protocol_version=PROTOCOL_VERSION,
+                    remedies=list(self._remedies()),
+                )
+                await call.send_message(pb.ProbeMessage(hello=hello))
+                async with asyncio.timeout(WELCOME_TIMEOUT):
+                    welcome = await self._await_welcome(call)
+                if welcome is None:
+                    return "failed"
+                reached = "ready"
+                self._set_status("ready", welcome.session_id)
+                with self._lock:
+                    self._acks = _acknowledges(welcome.protocol_version)
+                out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue(self.max_outbound)
+                await self._serve(call, welcome, out)
         except _RefusedError:
             return "refused"
+        except Exception as err:  # noqa: BLE001 - any failure of the link means: reconnect
+            log.debug("heals: healer link: %s: %s", type(err).__name__, err)
         finally:
-            out.put(None)
-            if call is not None:
-                call.cancel()
             channel.close()
         return reached
 
-    def _await_welcome(
-        self, inbox: queue.Queue[pb.HealerMessage | _Closed], stop: threading.Event
-    ) -> pb.Welcome | None:
-        while not stop.is_set():
-            try:
-                first = inbox.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if isinstance(first, _Closed):
-                return None
-            kind = first.WhichOneof("body")
-            if kind == "refusal":
-                log.warning(
-                    "heals: healer refused this probe: %s (%s)",
-                    first.refusal.reason,
-                    first.refusal.detail,
-                )
-                raise _RefusedError
-            if kind == "welcome":
-                return first.welcome
+    async def _await_welcome(self, call: _Call) -> pb.Welcome | None:
+        first = await call.recv_message()
+        if first is None:
             return None
+        kind = first.WhichOneof("body")
+        if kind == "refusal":
+            log.warning(
+                "heals: healer refused this probe: %s (%s)",
+                first.refusal.reason,
+                first.refusal.detail,
+            )
+            raise _RefusedError
+        if kind == "welcome":
+            return first.welcome
         return None
 
-    def _serve(
-        self,
-        welcome: pb.Welcome,
-        out: queue.Queue[pb.ProbeMessage | None],
-        inbox: queue.Queue[pb.HealerMessage | _Closed],
-        stop: threading.Event,
+    async def _serve(
+        self, call: _Call, welcome: pb.Welcome, out: asyncio.Queue[pb.ProbeMessage]
     ) -> None:
+        """Until the stream ends: one sender, one reader, one clock."""
+        treatments: set[asyncio.Task[None]] = set()
+        tasks = [
+            asyncio.create_task(self._send(call, out)),
+            asyncio.create_task(self._read(call, out, treatments)),
+            asyncio.create_task(self._tick(welcome, out)),
+        ]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if err := task.exception():
+                    raise err
+        finally:
+            for task in (*tasks, *treatments):
+                task.cancel()
+            await asyncio.gather(*tasks, *treatments, return_exceptions=True)
+
+    @staticmethod
+    async def _send(call: _Call, out: asyncio.Queue[pb.ProbeMessage]) -> None:
+        while True:
+            await call.send_message(await out.get())
+
+    async def _read(
+        self,
+        call: _Call,
+        out: asyncio.Queue[pb.ProbeMessage],
+        treatments: set[asyncio.Task[None]],
+    ) -> None:
+        while (msg := await call.recv_message()) is not None:
+            kind = msg.WhichOneof("body")
+            if kind == "batch_ack":
+                self._ack(msg.batch_ack)
+            elif kind == "treatment":
+                envelope = msg.treatment.envelope
+                if not self._admit_in_flight():
+                    log.warning("heals: %d treatments in flight; refused", self.max_in_flight)
+                    busy = rejected(envelope, None, adm.Reason.RATE_LIMITED)
+                    await out.put(pb.ProbeMessage(treatment_result=busy))
+                    continue
+                task = asyncio.create_task(self._treatment(envelope, out))
+                treatments.add(task)
+                task.add_done_callback(treatments.discard)
+
+    async def _tick(self, welcome: pb.Welcome, out: asyncio.Queue[pb.ProbeMessage]) -> None:
+        """Pending batches again, then a flush every flush_every and a
+        heartbeat (with retries) every heartbeat_seconds."""
+        await self._resend_pending(out)
         max_batch = welcome.max_batch_size or 500
         beat_every = float(max(welcome.heartbeat_seconds, 1))
         next_flush = time.monotonic() + self.flush_every
         next_beat = time.monotonic() + beat_every
-        while not stop.is_set():
-            wait = max(0.0, min(next_flush, next_beat) - time.monotonic())
-            try:
-                msg = inbox.get(timeout=min(wait, 0.2))
-            except queue.Empty:
-                msg = None
-            if isinstance(msg, _Closed):
-                return
-            if msg is not None:
-                self._handle(msg, out)
+        while True:
+            await asyncio.sleep(max(0.0, min(next_flush, next_beat) - time.monotonic()))
             now = time.monotonic()
             if now >= next_flush:
-                self._flush(out, max_batch)
-                next_flush = now + self.flush_every
+                await self._flush(out, max_batch)
+                next_flush = time.monotonic() + self.flush_every
             if now >= next_beat:
-                out.put(pb.ProbeMessage(heartbeat=pb.Heartbeat(at=_now())))
-                self._resend_retries(out)
+                await out.put(pb.ProbeMessage(heartbeat=pb.Heartbeat(at=_now())))
+                await self._resend_retries(out)
                 next_beat = now + beat_every
 
-    def _handle(self, msg: pb.HealerMessage, out: queue.Queue[pb.ProbeMessage | None]) -> None:
-        kind = msg.WhichOneof("body")
-        if kind == "batch_ack":
-            self._ack(msg.batch_ack)
-        elif kind == "treatment":
-            envelope = msg.treatment.envelope
+    def _admit_in_flight(self) -> bool:
+        with self._lock:
+            if self._in_flight >= self.max_in_flight:
+                return False
+            self._in_flight += 1
+            return True
 
-            def treat() -> None:
-                out.put(pb.ProbeMessage(treatment_result=self._treat_one(envelope)))
+    async def _treatment(
+        self, envelope: pb.SignedEnvelope, out: asyncio.Queue[pb.ProbeMessage]
+    ) -> None:
+        """Runs one treatment in its own thread, which holds its in-flight
+        slot until it returns (a cancelled session does not free it)."""
+        loop = asyncio.get_running_loop()
+        done: asyncio.Future[pb.TreatmentResult] = loop.create_future()
 
-            threading.Thread(target=treat, daemon=True, name="heals-treatment").start()
+        def work() -> None:
+            try:
+                result = self._treat_one(envelope)
+            except Exception as err:  # noqa: BLE001 - reported, never raised
+                log.warning("heals: treatment failed: %s", err)
+                result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
+            finally:
+                with self._lock:
+                    self._in_flight -= 1
+            with contextlib.suppress(RuntimeError):  # the loop is gone: the link stopped
+                loop.call_soon_threadsafe(_settle, done, result)
+
+        threading.Thread(target=work, daemon=True, name="heals-treatment").start()
+        await out.put(pb.ProbeMessage(treatment_result=await done))
 
     def _treat_one(self, envelope: pb.SignedEnvelope) -> pb.TreatmentResult:
         if self._treat is None:
@@ -258,7 +326,7 @@ class Link:
             )
         return self._treat(envelope)
 
-    def _flush(self, out: queue.Queue[pb.ProbeMessage | None], max_batch: int) -> None:
+    async def _flush(self, out: asyncio.Queue[pb.ProbeMessage], max_batch: int) -> None:
         while True:
             with self._lock:
                 batch = self._buf[:max_batch]
@@ -268,7 +336,7 @@ class Link:
                 return
             sb = pb.SignalBatch(signals=batch, dropped=dropped)
             self._keep(sb)
-            out.put(pb.ProbeMessage(signals=sb))
+            await out.put(pb.ProbeMessage(signals=sb))
             with self._lock:
                 self._sent += len(batch)
 
@@ -304,7 +372,7 @@ class Link:
             del self._pending[ack.batch_id]
             self._resend.discard(ack.batch_id)
 
-    def _resend_pending(self, out: queue.Queue[pb.ProbeMessage | None]) -> None:
+    async def _resend_pending(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         """After Welcome: every pending batch again, oldest first. A healer that
         no longer acknowledges gets them once, without ids."""
         with self._lock:
@@ -314,36 +382,46 @@ class Link:
                 self._pending.clear()
             self._resend.clear()
         for b in batches:
-            out.put(pb.ProbeMessage(signals=b))
+            await out.put(pb.ProbeMessage(signals=b))
 
-    def _resend_retries(self, out: queue.Queue[pb.ProbeMessage | None]) -> None:
+    async def _resend_retries(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         with self._lock:
             batches = [self._pending[i] for i in sorted(self._resend) if i in self._pending]
             self._resend.clear()
         for b in batches:
-            out.put(pb.ProbeMessage(signals=b))
+            await out.put(pb.ProbeMessage(signals=b))
 
     def _set_status(self, status: str, session: str) -> None:
         with self._lock:
             self._status, self._session = status, session
 
 
-def _requests(out: queue.Queue[pb.ProbeMessage | None]) -> Iterator[pb.ProbeMessage]:
-    """The request stream: everything put on ``out``, until None."""
-    while True:
-        msg = out.get()
-        if msg is None:
-            return
-        yield msg
+async def _watch(stop: threading.Event, stopped: asyncio.Event) -> None:
+    """Carries the probe's thread-safe stop into the loop."""
+    while not stop.is_set():
+        await asyncio.sleep(0.05)
+    stopped.set()
 
 
-def _read(call: Iterator[pb.HealerMessage], inbox: queue.Queue[pb.HealerMessage | _Closed]) -> None:
+async def _unless[T](stopped: asyncio.Event, work: Coroutine[Any, Any, T]) -> T | None:
+    """Awaits work unless stopped is set first; then cancels it and gives None."""
+    task = asyncio.create_task(work)
+    halt = asyncio.create_task(stopped.wait())
     try:
-        for msg in call:
-            inbox.put(msg)
-        inbox.put(_Closed(None))
-    except grpc.RpcError as err:
-        inbox.put(_Closed(err))
+        await asyncio.wait([task, halt], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        halt.cancel()
+    if task.done():
+        return task.result()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    return None
+
+
+def _settle(done: asyncio.Future[pb.TreatmentResult], result: pb.TreatmentResult) -> None:
+    if not done.done():
+        done.set_result(result)
 
 
 def _acknowledges(version: str) -> bool:

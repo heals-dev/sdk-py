@@ -133,7 +133,7 @@ def _signature_valid(key: Key, payload: bytes, signature: bytes) -> bool:
             ed25519.Ed25519PublicKey.from_public_bytes(key.public).verify(signature, payload)
         else:
             return False
-    except (InvalidSignature, ValueError, TypeError):
+    except InvalidSignature, ValueError, TypeError:
         return False
     return True
 

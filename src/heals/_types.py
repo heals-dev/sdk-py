@@ -14,6 +14,11 @@ from ._pb import probe_pb2 as pb
 Params = Mapping[str, Any]
 
 
+class HealsError(Exception):
+    """A misuse of the probe: bad config, a bad remedy, a bad signal, or a
+    Python that can't meet the TLS profile."""
+
+
 class Reversibility(IntEnum):
     """Whether a remedy can be undone; the policy gate uses it with the level."""
 
