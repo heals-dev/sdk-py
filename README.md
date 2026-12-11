@@ -1,3 +1,5 @@
+<img src="assets/python-logo.svg" alt="Python" width="64" height="64">
+
 # heals Python SDK
 
 The heals probe for Python services. Register the remedies your service
@@ -128,3 +130,11 @@ tools/ci.sh          # format, lint, strict types, tests (90% coverage floor), p
 
 Toolchain: Python 3.15.3 (`.python-version`, `.tool-versions`), uv, and protoc
 (35.1 or later) for `gen.sh`.
+
+## Trademarks
+
+"Python" and the Python logos are trademarks or registered trademarks of the
+Python Software Foundation, used here to show that this SDK is for Python.
+The logo above is the official Python logo, unmodified, from
+[python.org](https://www.python.org/community/logos/). This SDK is not
+affiliated with or endorsed by the Python Software Foundation.
