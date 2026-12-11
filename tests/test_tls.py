@@ -73,7 +73,7 @@ def _cert(
 class Pki:
     """A throwaway P-384 CA, a healer certificate for localhost and a probe's."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, healer_uris: tuple[str, ...] = (_tls.HEALER_ID,)) -> None:
         self.root = root
         ca_key = ec.generate_private_key(ec.SECP384R1())
         ca = _cert("heals test CA", ca_key, "heals test CA", ca_key, ca=True)
@@ -81,6 +81,7 @@ class Pki:
         sans: list[x509.GeneralName] = [
             x509.DNSName("localhost"),
             x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+            *(x509.UniformResourceIdentifier(u) for u in healer_uris),
         ]
         self.server_cert, self.server_key = self._leaf("healer", ca_key, sans)
         self.client_cert, self.client_key = self._leaf("patient-payments", ca_key, None)
@@ -116,8 +117,8 @@ class Pki:
         ctx.set_alpn_protocols(["h2"])
         return ctx
 
-    def client(self) -> ssl.SSLContext:
-        return heals.client_tls(self.client_cert, self.client_key, self.ca)
+    def client(self, healer_id: str = _tls.HEALER_ID) -> ssl.SSLContext:
+        return heals.client_tls(self.client_cert, self.client_key, self.ca, healer_id)
 
 
 @pytest.fixture
@@ -125,12 +126,12 @@ def pki(tmp_path: Path) -> Pki:
     return Pki(tmp_path)
 
 
-def _handshake(port: int, ctx: ssl.SSLContext) -> str:
+def _handshake(port: int, ctx: ssl.SSLContext, server_hostname: str = "localhost") -> str:
     """Connects with ctx and gives the negotiated key exchange group."""
 
     async def go() -> str:
         _, writer = await asyncio.open_connection(
-            "127.0.0.1", port, ssl=ctx, server_hostname="localhost"
+            "127.0.0.1", port, ssl=ctx, server_hostname=server_hostname
         )
         try:
             return str(writer.get_extra_info("ssl_object").group())
@@ -226,3 +227,51 @@ def test_plaintext_only_to_loopback() -> None:
 
 def test_tls_may_go_anywhere(pki: Pki) -> None:
     heals.Probe(heals.Config(patient="p", healer="10.0.0.7:7443", credentials=pki.client()))
+
+
+@pytest.mark.parametrize("uris", [(), ("spiffe://heals.dev/patient/checkout",)])
+def test_a_server_without_the_healer_identity_is_refused(tmp_path: Path, serve, uris) -> None:
+    # The same CA and the right host name are not enough.
+    pki = Pki(tmp_path, healer_uris=uris)
+    s = serve("ack", tls=pki.server("MLKEM1024"))
+    with pytest.raises(ssl.SSLCertVerificationError, match="does not name"):
+        _handshake(s.port, pki.client())
+
+    probe = heals.Probe(
+        heals.Config(
+            patient="payments",
+            healer=f"127.0.0.1:{s.port}",
+            credentials=pki.client(),
+            server_name="localhost",
+            min_backoff=0.05,
+            max_backoff=0.1,
+        )
+    )
+    probe.start()
+    try:
+        time.sleep(0.5)
+        assert probe.status().state != "ready"
+        assert s.healer.got.empty(), "no Hello to a server that is not the healer"
+    finally:
+        probe.stop()
+
+
+def test_the_host_name_is_still_checked(pki: Pki, serve) -> None:
+    s = serve("ack", tls=pki.server("MLKEM1024"))
+    with pytest.raises(ssl.SSLCertVerificationError, match=r"Hostname mismatch|doesn.t match"):
+        _handshake(s.port, pki.client(), server_hostname="elsewhere.example")
+
+
+def test_another_healer_identity_can_be_required(tmp_path: Path, serve) -> None:
+    pki = Pki(tmp_path, healer_uris=("spiffe://example.org/healer",))
+    s = serve("ack", tls=pki.server("MLKEM1024"))
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _handshake(s.port, pki.client())
+    assert _handshake(s.port, pki.client("spiffe://example.org/healer")) == "MLKEM1024"
+
+
+def test_uris_reads_only_uri_names() -> None:
+    cert = {"subjectAltName": (("DNS", "localhost"), ("URI", "spiffe://x/healer"))}
+    assert _tls.uris(cert) == ["spiffe://x/healer"]
+    assert _tls.uris(None) == []
+    assert _tls.uris({"subjectAltName": "bad"}) == []

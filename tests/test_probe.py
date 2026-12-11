@@ -525,3 +525,33 @@ def test_the_outbound_queue_is_bounded() -> None:
     assert stats.buffered <= 50
     assert stats.pending <= link.max_pending
     assert stats.dropped > 1000
+
+
+def test_no_replay_after_a_restart(signer) -> None:
+    # A restart empties the nonce store; a new executor refuses steps issued
+    # before it started, so a captured step can't run twice.
+    issued = datetime.now(UTC) - timedelta(minutes=1)
+    env = signer.sign(issued=issued)
+    first, tally, _ = executor_for(signer)
+    first._started = issued - timedelta(minutes=1)  # running before the step
+    assert first.handle(env).outcome == pb.OUTCOME_APPLIED
+    restarted, _, _ = executor_for(signer)
+    assert restarted.handle(env).reject_reason == pb.REJECT_REASON_EXPIRED
+    assert tally.count == 1
+
+
+def test_steps_valid_too_long_or_from_the_future_are_expired(signer) -> None:
+    ex, tally, _ = executor_for(signer)
+    now = datetime.now(UTC)
+    too_long = signer.sign(expires=now + timedelta(minutes=10))
+    future = signer.sign(issued=now + timedelta(minutes=2), expires=now + timedelta(minutes=3))
+    for env in (too_long, future):
+        assert ex.handle(env).reject_reason == pb.REJECT_REASON_EXPIRED
+    assert tally.count == 0
+
+
+def test_a_step_without_issued_at_is_expired(signer) -> None:
+    ex, _, _ = executor_for(signer)
+    step = signer.step()
+    step.ClearField("issued_at")
+    assert ex.handle(signer.envelope(step)).reject_reason == pb.REJECT_REASON_EXPIRED

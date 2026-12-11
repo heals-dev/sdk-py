@@ -283,10 +283,17 @@ class Probe:
         return executor.handle(envelope)
 
 
-def client_tls(cert_file: str | Path, key_file: str | Path, ca_file: str | Path) -> ssl.SSLContext:
+def client_tls(
+    cert_file: str | Path,
+    key_file: str | Path,
+    ca_file: str | Path,
+    healer_id: str = _tls.HEALER_ID,
+) -> ssl.SSLContext:
     """Mutual TLS to the healer: this probe's certificate and key, and the CA
-    that pins the healer. TLS 1.3 only, AES-256-GCM, and ML-KEM-1024 key
-    exchange only (the P-384 + ML-KEM-1024 hybrid, then pure ML-KEM-1024):
-    CNSA 2.0. Raises HealsError when this Python can't offer that (it needs
-    Python 3.15+ with OpenSSL 3.5+); it never falls back to P-384."""
-    return _tls.client_context(cert_file, key_file, ca_file)
+    that pins the healer. The healer's certificate must also match the host
+    name and carry healer_id (``spiffe://heals.dev/healer``) as a URI SAN.
+    TLS 1.3 only, AES-256-GCM, and ML-KEM-1024 key exchange only (the P-384 +
+    ML-KEM-1024 hybrid, then pure ML-KEM-1024): CNSA 2.0. Raises HealsError
+    when this Python can't offer that (it needs Python 3.15+ with OpenSSL
+    3.5+); it never falls back to P-384."""
+    return _tls.client_context(cert_file, key_file, ca_file, healer_id)

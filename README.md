@@ -58,6 +58,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   and a Python or OpenSSL that can't set these groups makes `client_tls` raise
   `HealsError` instead of building a weaker context. Set `server_name` when
   `healer` is an IP address.
+- **The healer's identity is checked.** Its certificate must chain to your CA,
+  match the host name, and carry the URI SAN `spiffe://heals.dev/healer`
+  (`client_tls(..., healer_id=...)` names another), so no other certificate
+  from the same CA can pose as the healer. Nothing is sent before that check.
 - **Plaintext only on loopback.** Without `credentials` the healer must be
   `localhost`, `127.0.0.0/8` or `::1`; any other address is refused when the
   `Probe` is built.
@@ -70,7 +74,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only if you add it to `allowed_algorithms`), this patient, not
-  expired (30 s of clock skew allowed), not replayed, a registered remedy, the
+  expired (30 s of clock skew allowed; a step issued more than 30 s in the
+  future, valid for more than 300 s, or issued before this probe started is
+  expired too, so a captured step can't be replayed after a restart), not
+  replayed, a registered remedy, the
   kill switch off (`probe.set_kill_switch`), within the rate limit (6 a minute),
   and the remedy's own `validate`.
 - **Treatments in flight are bounded** (`max_treatments_in_flight`, 4 by

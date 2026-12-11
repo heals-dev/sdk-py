@@ -68,6 +68,9 @@ class Executor:
         self._now = now
         self._lock = threading.Lock()
         self._nonces: dict[bytes, datetime] = {}
+        # Steps issued before the store started are refused, so a restart (an
+        # empty store) can't readmit a step that already ran.
+        self._started = now()
         self._recent: list[datetime] = []
         self._undo: dict[str, _Undo] = {}
         self._max_overrunning = max_overrunning if max_overrunning > 0 else 4
@@ -101,6 +104,7 @@ class Executor:
                     within_limits=lambda _s: len(self._recent) < self._per_minute,
                     validate=validate,
                     allowed_algorithms=self._allowed,
+                    store_started_at=self._started,
                 ),
             )
             if reason is not None or step is None:

@@ -173,7 +173,7 @@ class Signer:
         params = Struct()
         params.update(overrides.pop("params", {}))
         issued, expires = Timestamp(), Timestamp()
-        issued.FromDatetime(now)
+        issued.FromDatetime(overrides.pop("issued", now))
         expires.FromDatetime(overrides.pop("expires", now + timedelta(seconds=60)))
         fields: dict[str, Any] = {
             "treatment_id": "t1",

@@ -36,8 +36,15 @@ ALGORITHMS = (MLDSA87, ECDSA_P384, ED25519)
 #: CNSA-approved only; Ed25519 must be allowed explicitly.
 DEFAULT_ALLOWED: tuple[str, ...] = (MLDSA87, ECDSA_P384)
 
-#: How long after expires_at a step is still accepted.
+#: How far clocks may disagree: a step is still accepted this long after
+#: expires_at, and may be issued this far in the future.
 SKEW = timedelta(seconds=30)
+
+#: The longest a step may be valid, from issued_at to expires_at. With
+#: Context.store_started_at it keeps every admissible step inside the life of
+#: the probe's in-memory nonce store, so a restart can't readmit a step that
+#: already ran.
+MAX_LIFETIME = timedelta(seconds=300)
 
 
 class Reason(StrEnum):
@@ -78,6 +85,10 @@ class Context:
     within_limits: Callable[[pb.TreatmentStep], bool]
     validate: Callable[[pb.TreatmentStep], None]  # raises to refuse
     allowed_algorithms: Iterable[str] = DEFAULT_ALLOWED
+    #: When the probe's nonce store was created. A step issued before it (less
+    #: SKEW) is expired: the store can't know whether it already ran. Every
+    #: probe sets it; None sets no bound.
+    store_started_at: datetime | None = None
 
 
 def admit(
@@ -89,7 +100,7 @@ def admit(
         return None, Reason.BAD_SIGNATURE
     checks: tuple[tuple[Callable[[], bool], Reason], ...] = (
         (lambda: step.patient == ctx.patient, Reason.PATIENT_MISMATCH),
-        (lambda: _fresh(step, ctx.now), Reason.EXPIRED),
+        (lambda: _fresh(step, ctx.now, ctx.store_started_at), Reason.EXPIRED),
         (lambda: not ctx.seen_nonce(step.nonce), Reason.REPLAY),
         (lambda: ctx.registered(step.remedy), Reason.UNKNOWN_REMEDY),
         (lambda: not ctx.kill_switch, Reason.KILL_SWITCH),
@@ -138,11 +149,17 @@ def _signature_valid(key: Key, payload: bytes, signature: bytes) -> bool:
     return True
 
 
-def _fresh(step: pb.TreatmentStep, now: datetime) -> bool:
-    if not step.HasField("expires_at"):
+def _fresh(step: pb.TreatmentStep, now: datetime, store_started: datetime | None) -> bool:
+    if not step.HasField("expires_at") or not step.HasField("issued_at"):
         return False
+    issued = step.issued_at.ToDatetime(tzinfo=UTC)
     expires = step.expires_at.ToDatetime(tzinfo=UTC)
-    return now <= expires + SKEW
+    return (
+        now <= expires + SKEW
+        and issued <= now + SKEW
+        and expires - issued <= MAX_LIFETIME
+        and (store_started is None or issued >= store_started - SKEW)
+    )
 
 
 def _valid(ctx: Context, step: pb.TreatmentStep) -> bool:

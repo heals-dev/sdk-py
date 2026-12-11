@@ -6,6 +6,13 @@ group first, then pure ML-KEM-1024, and never a classical group, so a link
 that comes up is post-quantum. The standard ``ssl`` module can set groups
 from Python 3.15, and OpenSSL knows ML-KEM from 3.5; with less, building the
 context fails rather than settling for P-384.
+
+Beyond the CA chain and the host name, the healer's certificate must carry
+its identity as a URI SAN (``spiffe://heals.dev/healer`` by default), so no
+other certificate from the same CA can pose as the healer. The standard
+``ssl`` module has no verify callback, so the context's ``sslobject_class``
+checks the peer's URI SANs as soon as the handshake completes, before
+anything is sent.
 """
 
 from __future__ import annotations
@@ -13,12 +20,16 @@ from __future__ import annotations
 import ipaddress
 import ssl
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from ._types import HealsError
 
 #: The key exchange groups offered, in order of preference (OpenSSL names).
 GROUPS = "SecP384r1MLKEM1024:MLKEM1024"
+#: The identity a healer's certificate carries, as a URI SAN.
+HEALER_ID = "spiffe://heals.dev/healer"
 #: The one TLS 1.3 cipher suite offered.
 CIPHERSUITE = "TLS_AES_256_GCM_SHA384"
 
@@ -29,9 +40,13 @@ _REQUIREMENT = (
 
 
 def client_context(
-    cert_file: str | Path, key_file: str | Path, ca_file: str | Path
+    cert_file: str | Path,
+    key_file: str | Path,
+    ca_file: str | Path,
+    healer_id: str = HEALER_ID,
 ) -> ssl.SSLContext:
-    """Mutual TLS 1.3 to the healer, pinned to ca_file, ML-KEM-1024 only."""
+    """Mutual TLS 1.3 to the healer, pinned to ca_file and healer_id,
+    ML-KEM-1024 only."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -41,7 +56,30 @@ def client_context(
     ctx.load_verify_locations(cafile=str(ca_file))
     ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
     ctx.set_alpn_protocols(["h2"])
+    ctx.sslobject_class = healer_object(healer_id)
     return ctx
+
+
+def uris(peercert: Mapping[str, Any] | None) -> list[str]:
+    """The URI SANs of a certificate as ssl's getpeercert() returns it."""
+    names = (peercert or {}).get("subjectAltName", ())
+    if not isinstance(names, tuple):
+        return []
+    return [str(v) for k, v in names if k == "URI"]
+
+
+def healer_object(expected: str) -> type[ssl.SSLObject]:
+    """An SSLObject class that fails the handshake unless the server's
+    certificate names expected as a URI SAN."""
+
+    class HealerObject(ssl.SSLObject):
+        def do_handshake(self) -> None:
+            super().do_handshake()
+            if expected not in uris(self.getpeercert()):
+                msg = f"heals: the server certificate does not name {expected}"
+                raise ssl.SSLCertVerificationError(msg)
+
+    return HealerObject
 
 
 def restrict(ctx: ssl.SSLContext) -> None:
