@@ -85,9 +85,10 @@ class Context:
     within_limits: Callable[[pb.TreatmentStep], bool]
     validate: Callable[[pb.TreatmentStep], None]  # raises to refuse
     allowed_algorithms: Iterable[str] = DEFAULT_ALLOWED
-    #: When the probe's nonce store was created. A step issued before it (less
-    #: SKEW) is expired: the store can't know whether it already ran. Every
-    #: probe sets it; None sets no bound.
+    #: When the probe's nonce store was created. A step issued before it is
+    #: expired: the store can't know whether it already ran. No skew applies,
+    #: so a restart soon after a step was issued can't readmit it. Every probe
+    #: sets it; None sets no bound.
     store_started_at: datetime | None = None
 
 
@@ -158,7 +159,7 @@ def _fresh(step: pb.TreatmentStep, now: datetime, store_started: datetime | None
         now <= expires + SKEW
         and issued <= now + SKEW
         and expires - issued <= MAX_LIFETIME
-        and (store_started is None or issued >= store_started - SKEW)
+        and (store_started is None or issued >= store_started)
     )
 
 
