@@ -1222,6 +1222,69 @@ def test_a_session_drops_its_connection_instead_of_closing_it(monkeypatch) -> No
     _link._abort(types.SimpleNamespace(_protocol=None))  # type: ignore[arg-type]
 
 
+def test_a_session_ends_at_its_maximum_age_and_counts_as_stable(serve, caplog) -> None:
+    """However well the healer answers, a session ends after max_session_age
+    so the next handshake checks its certificate (and CRL) again; it ended
+    normally, so the reconnect doesn't back off."""
+    server = serve("ack")
+    link = Link(
+        addr=server.addr, patient="p", probe_kind="sdk-py", probe_version="0", max_backoff=0.2
+    )
+    link.max_session_age = 0.5
+
+    async def run() -> str:
+        async with asyncio.timeout(10):
+            return await link._run_session()
+
+    with caplog.at_level(logging.INFO, "heals"):
+        assert asyncio.run(run()) == "ready"
+    assert "reconnecting to check the healer again" in caplog.text
+
+
+def test_a_session_past_its_age_waits_for_its_step_and_its_confirmation() -> None:
+    """The age never cuts a step off: the session ends only once the step's
+    result went out and a heartbeat answer confirmed it."""
+    release = threading.Event()
+    lost: list[pb.TreatmentResult] = []
+
+    def treat(_envelope: pb.SignedEnvelope, _session: str, _live: Any) -> pb.TreatmentResult:
+        release.wait(5)
+        return pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_APPLIED, undo_ref="u9")
+
+    link = link_for(treat=treat, undelivered=lost.extend)
+    link.max_session_age = 0.05
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+    sent: list[str] = []
+
+    class Call:
+        def __init__(self) -> None:
+            self.answers: asyncio.Queue[pb.HealerMessage] = asyncio.Queue()
+            self.answers.put_nowait(request)
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            return await self.answers.get()
+
+        async def send_message(self, msg: pb.ProbeMessage) -> None:
+            kind = msg.WhichOneof("body")
+            sent.append(kind)
+            if kind == "heartbeat":
+                self.answers.put_nowait(pb.HealerMessage(heartbeat=pb.Heartbeat()))
+
+    async def run() -> None:
+        welcome = pb.Welcome(session_id="s-1", heartbeat_seconds=1)
+        serve = asyncio.create_task(link._serve(Call(), welcome, _link._Outbound(16)))  # type: ignore[arg-type]
+        await asyncio.sleep(0.5)  # well past its age, the step still runs
+        assert not serve.done()
+        release.set()
+        async with asyncio.timeout(10):
+            await serve
+
+    asyncio.run(run())
+    result_at = sent.index("treatment_result")
+    assert "heartbeat" in sent[result_at:]  # confirmed before the end
+    assert not lost
+
+
 def test_after_a_flood_the_link_waits_the_longest_backoff() -> None:
     link = link_for(min_backoff=0.5, max_backoff=30)
     assert link._retry("flooded", 0.5) == (30, 1.0)

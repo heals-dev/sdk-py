@@ -66,7 +66,13 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   revoked is refused too. The CRL (PEM or DER) is read at every handshake,
   so replacing the file takes effect at the next connection. A CRL that
   can't be read, isn't signed by the certificate's issuer, or is past its
-  next update refuses the healer: it fails closed.
+  next update refuses the healer: it fails closed. The certificate (and
+  CRL) is checked only at the handshake, so a session lasts at most an
+  hour (less up to 10% jitter) and then reconnects: a revocation or an
+  expiry reaches a session already open within the hour, however well its
+  peer answers. The session ends at the first moment none of its steps
+  runs and none of its results waits to go out or be confirmed, and the
+  reconnect doesn't back off.
 - **Plaintext only on loopback.** Without `credentials` the healer must be a
   `127.0.0.0/8` or `::1` address, or a name whose every address is one of
   those (the probe then dials that address); anything else is refused when

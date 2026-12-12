@@ -134,6 +134,14 @@ MAX_HEALER_MESSAGES_PER_MINUTE = 1000
 #: many, each parsed here in Python: past this the connection is dropped as
 #: a flood.
 MAX_HEALER_FRAMES_PER_MINUTE = 20_000
+#: The longest a session lasts, in seconds, less up to 10% of random jitter
+#: per session. The healer's certificate is checked (chain, expiry, and the
+#: CRL when one is given) only at the handshake: ending each session after
+#: this, and reconnecting, applies a revocation or an expiry to a session
+#: that was already open, however well its peer answers. It ends at the
+#: first moment none of its steps runs and none of its results waits to go
+#: out or to be confirmed, so no treatment is cut off by it.
+MAX_SESSION_AGE = 3600.0
 #: Results sent but not yet confirmed (see _Unconfirmed) kept per session.
 MAX_UNCONFIRMED = 64
 
@@ -229,6 +237,11 @@ class _Leftover:
             self._results.extend(lost)
             return self._take()
 
+    def running(self) -> int:
+        """How many of the session's treatments are still running."""
+        with self._lock:
+            return self._running
+
     def _take(self) -> list[pb.TreatmentResult]:
         if not self._closed or self._running > 0:
             return []
@@ -306,6 +319,8 @@ class Link:
         self.max_in_flight = max_in_flight if max_in_flight > 0 else 4
         self.max_outbound = max_outbound if max_outbound > 0 else 16
         self._clock = clock
+        #: MAX_SESSION_AGE; an attribute so tests can shorten it.
+        self.max_session_age = MAX_SESSION_AGE
 
         self._lock = threading.Lock()
         # Signals and pending batches are kept encoded, so what they hold is
@@ -520,6 +535,7 @@ class Link:
                 )
             ),
             asyncio.create_task(self._tick(welcome, out)),
+            asyncio.create_task(self._age_out(out, unconfirmed, leftover)),
         ]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -553,6 +569,22 @@ class Link:
                     lost.append(msg.treatment_result)
             if left := leftover.close(lost):
                 self._lost_soon(left)
+
+    async def _age_out(
+        self,
+        out: asyncio.Queue[pb.ProbeMessage],
+        unconfirmed: _Unconfirmed,
+        leftover: _Leftover,
+    ) -> None:
+        """Returns, which ends the session, once it is MAX_SESSION_AGE old (less
+        jitter) and none of its steps runs, none of its results is queued and
+        every result it sent is confirmed: the reconnect checks the healer's
+        certificate again."""
+        age = self.max_session_age * (1 - random.uniform(0, 0.1))  # noqa: S311 - jitter
+        await asyncio.sleep(age)
+        while leftover.running() or _results_queued(out) or unconfirmed.results:
+            await asyncio.sleep(min(self.flush_every, 1.0))
+        log.info("heals: session is %.3gs old; reconnecting to check the healer again", age)
 
     async def _send(
         self,
@@ -1116,6 +1148,14 @@ def _abort(channel: Channel) -> None:
     transport = getattr(getattr(protocol, "connection", None), "_transport", None)
     if transport is not None:
         transport.abort()
+
+
+def _results_queued(out: asyncio.Queue[pb.ProbeMessage]) -> bool:
+    """Whether a treatment result waits in out (an _Outbound keeps them
+    apart, ahead of everything else)."""
+    if isinstance(out, _Outbound):
+        return bool(out._first)
+    return any(m.WhichOneof("body") == "treatment_result" for m in out._queue)  # type: ignore[attr-defined]
 
 
 def _heartbeat_every(welcome: pb.Welcome) -> float:
