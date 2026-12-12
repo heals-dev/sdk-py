@@ -114,7 +114,8 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   session ends is refused, never run), a registered remedy, the
   kill switch off (`probe.set_kill_switch`, which never waits for a running
   step, and is read again right before the remedy runs), within the rate limit (6 a minute), and the remedy's own `validate`,
-  which runs within the same deadline as the remedy. Refusals are logged
+  which runs within the same deadline as the remedy. A step refused by
+  validation counts towards the rate limit too. Refusals are logged
   sampled (the first, then every 100th, with the count). After 10 steps in
   a minute refused for a bad signature, or with a valid one but for another
   patient, expired or replayed, further steps are refused `rate_limited`

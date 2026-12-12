@@ -203,6 +203,11 @@ class Executor:
                 reason = reason or adm.Reason.BAD_SIGNATURE
                 if reason in _COSTLY:
                     self._bad.append(now)
+                elif reason == adm.Reason.INVALID_PARAMS:
+                    # Refused by validation, which comes after the rate limit
+                    # and may run the remedy's own validate: it counts as a
+                    # step, so refused ones can't repeat it without limit.
+                    self._recent.append(now)
                 return self._refuse(envelope, step, reason)
             self._recent.append(now)
             # Validation may have taken a while: the switch is read again

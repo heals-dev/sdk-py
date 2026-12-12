@@ -667,3 +667,22 @@ def test_a_replayed_signed_step_counts_towards_the_verify_limit(signer, monkeypa
         pb.REJECT_REASON_RATE_LIMITED
     )
     assert not checked
+
+
+def test_steps_refused_by_validate_count_towards_the_rate_limit(signer) -> None:
+    calls: list[int] = []
+
+    def validate(_p: heals.Params) -> None:
+        calls.append(1)
+        raise ValueError("no")
+
+    picky = heals.Remedy(
+        name="picky", description="d", apply=print, rollback=print, validate=validate
+    )
+    ex = executor(signer, {"picky": picky}, per_minute=3)
+    for _ in range(3):
+        refused = ex.handle(signer.sign(remedy="picky"), "s-1")
+        assert refused.reject_reason == pb.REJECT_REASON_INVALID_PARAMS
+    limited = ex.handle(signer.sign(remedy="picky"), "s-1")
+    assert limited.reject_reason == pb.REJECT_REASON_RATE_LIMITED
+    assert len(calls) == 3
