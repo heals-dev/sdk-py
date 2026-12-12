@@ -11,6 +11,8 @@ import types
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import h2.config
+import h2.connection
 import pytest
 from conftest import Signer, wait_until
 from cryptography.hazmat.primitives.asymmetric import mldsa
@@ -1262,6 +1264,40 @@ def test_a_flood_of_tiny_http2_frames_drops_the_connection() -> None:
     assert not link._counted(messages=1)
     clock[0] += 60
     assert link._counted(messages=1, frames=10)
+
+
+def test_frames_that_make_no_h2_event_count_towards_the_budget() -> None:
+    """h2 parses an ALTSVC, or a RST_STREAM on a stream never opened, and
+    makes no event of it: frames are counted by their headers, so a flood
+    of those is dropped too."""
+    link = link_for(clock=lambda: 0.0)
+    aborted: list[bool] = []
+    h2conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+    h2conn.initiate_connection()
+    h2conn.send_headers(
+        1, [(":method", "POST"), (":path", "/x"), (":scheme", "http"), (":authority", "h")]
+    )
+    connection = types.SimpleNamespace(
+        feed=h2conn.receive_data,
+        _transport=types.SimpleNamespace(abort=lambda: aborted.append(True)),
+    )
+    call = types.SimpleNamespace(_stream=types.SimpleNamespace(connection=connection))
+    _link.bound_frames(call, link._frames_allowed)  # type: ignore[arg-type]
+    # SETTINGS (empty), then RST_STREAM on stream 2, never opened.
+    settings = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+    rst = b"\x00\x00\x04\x03\x00\x00\x00\x00\x02" + b"\x00\x00\x00\x00"
+    assert connection.feed(settings)
+    assert connection.feed(rst * 10) == []  # no events
+    assert link._frames == 11
+    # Frames split across reads anywhere are counted once each.
+    data = rst * 7
+    for i in range(0, len(data), 5):
+        connection.feed(data[i : i + 5])
+    assert link._frames == 18
+    limit = _link.MAX_HEALER_FRAMES_PER_MINUTE
+    connection.feed(rst * (limit - 18 + 1))
+    assert aborted
+    assert link._frames_flooded
 
 
 def test_a_real_session_over_the_frame_budget_ends_flooded(serve, monkeypatch) -> None:

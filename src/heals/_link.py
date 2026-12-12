@@ -131,8 +131,10 @@ MAX_HEARTBEAT_SECONDS = 60
 #: ends and the reconnect waits the longest backoff, so a peer that floods
 #: the link without the signing key can't keep the service busy decoding.
 MAX_HEALER_MESSAGES_PER_MINUTE = 1000
-#: The most HTTP/2 frames (h2 events: DATA, PING, SETTINGS, ...) the healer
-#: may send in a minute, counted the same way. A message of up to 64 KiB is
+#: The most HTTP/2 frames (DATA, PING, SETTINGS, ...) the healer may send in
+#: a minute, counted the same way, by their headers as they arrive (or by
+#: the h2 events they make, if more), so a frame h2 parses without an event
+#: counts too. A message of up to 64 KiB is
 #: a few frames; one cut into tiny DATA frames, or a stream of PINGs, is
 #: many, each parsed here in Python: past this the connection is dropped as
 #: a flood.
@@ -1178,20 +1180,51 @@ def bound_receive(call: _Call, limit: int) -> None:
     stream.recv_data = recv_data  # type: ignore[method-assign]
 
 
+class _FrameCounter:
+    """Counts the HTTP/2 frames in a byte stream read in pieces: each has a
+    9-byte header whose first 3 bytes are the length of the payload that
+    follows."""
+
+    def __init__(self) -> None:
+        self._head = b""  # a header's bytes read so far
+        self._skip = 0  # payload bytes of the last frame still to come
+
+    def count(self, data: bytes) -> int:
+        """How many frames start in data."""
+        n, i = 0, 0
+        while True:
+            step = min(self._skip, len(data) - i)
+            i, self._skip = i + step, self._skip - step
+            if self._skip:
+                return n
+            need = 9 - len(self._head)
+            self._head += data[i : i + need]
+            i += need
+            if len(self._head) < 9:
+                return n
+            self._skip, self._head = int.from_bytes(self._head[:3], "big"), b""
+            n += 1
+
+
 def bound_frames(call: _Call, allowed: Callable[[int], bool]) -> None:
     """Counts the HTTP/2 frames the healer sends on this connection: each
-    read from the socket is parsed into events (one per frame) and allowed
-    is told how many; once it says no, the connection is dropped before they
-    are processed. Messages are counted only once whole, so without this one
-    message cut into thousands of one-byte DATA frames, or a stream of PINGs,
-    would cost the service a frame parse each and count for nothing."""
+    read from the socket is counted, by the frame headers in it or the
+    events h2 makes of it if more, and allowed is told how many; once it
+    says no, the connection is dropped before they are processed. Messages
+    are counted only once whole, so without this one message cut into
+    thousands of one-byte DATA frames, or a stream of PINGs, would cost the
+    service a frame parse each and count for nothing; frames are counted by
+    their headers, not only by events, since h2 makes none of some (an
+    ALTSVC, a RST_STREAM on a stream never opened)."""
     # grpclib has no public hook for this either.
     connection = call._stream.connection
     feed = connection.feed
+    frames = _FrameCounter()
 
     def counted_feed(data: bytes) -> list[Any]:
+        n = frames.count(data)
         events = feed(data)
-        if not allowed(len(events)):
+        if not allowed(max(n, len(events))):
             connection._transport.abort()
             return []
         return events
