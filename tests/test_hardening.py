@@ -758,6 +758,28 @@ def test_a_session_up_less_than_max_backoff_is_brief(monkeypatch) -> None:
         assert asyncio.run(link._run_session()) == outcome
 
 
+def test_a_flood_cant_push_an_unacknowledged_batch_out_of_pending() -> None:
+    """While the healer doesn't acknowledge, a flood of one signal fills
+    the buffer, not pending: the batch of another incident still waits for
+    its ack (and its redeliveries) after any number of flushes."""
+    link = link_for(max_pending=4, max_buffer=10)
+    link._acks = True
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    link.enqueue(pb.Signal(id="crit", fingerprint="db-down"))
+    asyncio.run(link._flush(out, 500))
+    for i in range(200):
+        link.enqueue(pb.Signal(id=f"n{i}", fingerprint="noisy"))
+        asyncio.run(link._flush(out, 500))
+    assert 1 in link._pending
+    assert len(link._pending) == 4
+    assert link.stats().buffered == 10
+    # Its ack makes room: the buffered signals go at the next flush.
+    link._ack(pb.BatchAck(batch_id=1))
+    asyncio.run(link._flush(out, 500))
+    assert len(link._pending) == 4
+    assert link.stats().buffered == 0
+
+
 def test_a_log_handler_that_reports_signals_cant_deadlock_a_give_up() -> None:
     """A batch is given up while the link's lock is held; its warning is
     written after, so a handler that reports the warning as a signal works."""
@@ -774,10 +796,9 @@ def test_a_log_handler_that_reports_signals_cant_deadlock_a_give_up() -> None:
         out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
 
         def run() -> None:
-            for i in range(2):  # the 2nd batch pushes the 1st out
-                link.enqueue(pb.Signal(id=f"s{i}"))
-                asyncio.run(link._flush(out, 1))
-            for _ in range(SENDS + 1):  # and the 2nd is given up after its sends
+            link.enqueue(pb.Signal(id="s0"))
+            asyncio.run(link._flush(out, 1))
+            for _ in range(SENDS + 1):  # the batch is given up after its sends
                 asyncio.run(link._resend_pending(out))
 
         t = threading.Thread(target=run, daemon=True)
@@ -786,7 +807,7 @@ def test_a_log_handler_that_reports_signals_cant_deadlock_a_give_up() -> None:
         assert not t.is_alive(), "giving up a batch deadlocked on the link's lock"
     finally:
         logging.getLogger("heals").removeHandler(handler)
-    assert link.stats().buffered >= 2  # the handler's signals
+    assert link.stats().buffered >= 1  # the handler's signal
 
 
 def test_a_flood_of_one_signal_pushes_out_its_own_repeats_not_other_signals() -> None:

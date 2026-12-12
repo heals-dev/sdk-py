@@ -133,23 +133,21 @@ def test_a_retry_ack_resends_at_the_next_heartbeat(serve, started) -> None:
     wait_until(lambda: p.status().pending == 0)
 
 
-def test_pending_is_bounded_and_the_oldest_reported_dropped(serve, started) -> None:
+def test_pending_is_bounded_and_signals_wait_in_the_buffer(serve, started) -> None:
+    """While max_pending batches wait for an ack no new batch is sent:
+    signals wait in the buffer, where a flood drops its own, and no pending
+    batch is given up for a newer one."""
     s = serve("silent")
     p, _ = probe_for(s.addr, max_pending=2)
     started(p)
     wait_until(lambda: p.status().state == "ready")
-    for i in range(3):
+    for i in range(2):
         p.signal("crash", "consumer", f"s{i}")
         assert s.healer.next("signals").signals.batch_id == i + 1
-    # The oldest batch was given up; its signal is reported once, in a batch
-    # that is not itself kept (so a silent healer can't make it churn).
-    report = s.healer.next("signals").signals
-    assert (report.batch_id, report.dropped, len(report.signals)) == (0, 1, 0)
-    wait_until(lambda: p.status().pending == 2)
+    p.signal("crash", "consumer", "s2")
     time.sleep(0.2)
-    assert s.healer.got.empty(), "no churn while the healer stays silent"
-    p.signal("crash", "consumer", "s3")
-    assert s.healer.next("signals").signals.batch_id == 4
+    assert s.healer.got.empty(), "nothing sent while pending is full"
+    assert (p.status().pending, p.status().buffered) == (2, 1)
 
 
 def test_an_old_healer_gets_no_ids_and_nothing_is_kept(serve, started) -> None:

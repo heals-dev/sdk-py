@@ -14,9 +14,10 @@ acknowledges batches. Each batch carries a batch_id and stays pending until
 its BatchAck; after a reconnect pending batches are sent again, oldest
 first: the oldest alone, and the rest once the healer acknowledges it; an
 ack with retry sends the batch again at the next heartbeat. The healer
-ignores signals it already has. Pending batches are bounded: past the bound
-the oldest is given up and reported as dropped, and so is a batch sent
-MAX_BATCH_SENDS times without an ack (one the healer can't take must not
+ignores signals it already has. Pending batches are bounded: at the bound
+no new batch is sent, and signals wait in the buffer, where a flood drops
+its own repeats; a batch sent MAX_BATCH_SENDS times without an ack is given
+up and reported as dropped (one the healer can't take must not
 block the link for good). Every send counts. They live in memory.
 
 The backoff between connections starts over only after a session that
@@ -930,13 +931,18 @@ class Link:
     async def _flush(self, out: asyncio.Queue[pb.ProbeMessage], max_batch: int) -> None:
         """Sends at most the signals buffered when it starts, then returns:
         signals that keep coming can't keep it, and the heartbeats after it,
-        going for good."""
+        going for good. While max_pending batches wait for an ack it sends
+        none: the signals wait in the buffer, where a flood drops its own
+        (enqueue), instead of pushing out the oldest pending batch, whatever
+        incident it holds."""
         with self._lock:
             budget = len(self._buf)
         first = True
         while first or budget > 0:
             first = False
             with self._lock:
+                if self._acks and len(self._pending) >= self.max_pending:
+                    return
                 batch, taken = self._take(max_batch, budget)
                 dropped, self._dropped = self._dropped, 0
             budget -= taken
