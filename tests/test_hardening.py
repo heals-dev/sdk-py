@@ -1175,6 +1175,53 @@ def test_a_real_session_over_the_frame_budget_ends_flooded(serve, monkeypatch) -
     assert asyncio.run(run()) == "flooded"
 
 
+def test_the_heartbeat_interval_from_welcome_is_bounded(monkeypatch) -> None:
+    """A Welcome asking for 2**32 - 1 s can't switch off the heartbeats or
+    the silence check: both use at most MAX_HEARTBEAT_SECONDS."""
+    huge = pb.Welcome(session_id="s-1", heartbeat_seconds=2**32 - 1)
+    assert _link._heartbeat_every(huge) == _link.MAX_HEARTBEAT_SECONDS == 60
+    assert _link._heartbeat_every(pb.Welcome(heartbeat_seconds=0)) == 1
+    assert _link._heartbeat_every(pb.Welcome(heartbeat_seconds=5)) == 5
+    link = link_for()
+    idles: list[float | None] = []
+
+    async def read(*_: object, idle: float | None = None, **__: object) -> None:
+        idles.append(idle)
+
+    monkeypatch.setattr(link, "_read", read)
+    asyncio.run(link._serve(object(), huge, asyncio.Queue()))  # type: ignore[arg-type]
+    assert idles == [_link.IDLE_HEARTBEATS * 60]
+
+
+def test_a_session_drops_its_connection_instead_of_closing_it(monkeypatch) -> None:
+    """At the end of a session the transport is aborted: a graceful close
+    would keep, and wait to write, whatever it still holds for a healer that
+    stopped reading."""
+    link = link_for()
+    calls: list[str] = []
+    transport = types.SimpleNamespace(abort=lambda: calls.append("abort"))
+    protocol = types.SimpleNamespace(connection=types.SimpleNamespace(_transport=transport))
+    channel = types.SimpleNamespace(_protocol=protocol, close=lambda: calls.append("close"))
+
+    class Open:
+        async def __aenter__(self) -> object:
+            raise ConnectionError("gone")
+
+        async def __aexit__(self, *_: object) -> None:
+            pass
+
+    class Stub:
+        def __init__(self, _channel: object) -> None:
+            self.Connect = types.SimpleNamespace(open=Open)
+
+    monkeypatch.setattr(_link, "ProbeLinkStub", Stub)
+    monkeypatch.setattr(link, "_channel", lambda: channel)
+    assert asyncio.run(link._run_session()) == "failed"
+    assert calls == ["abort", "close"]
+    # A channel that never connected has nothing to drop.
+    _link._abort(types.SimpleNamespace(_protocol=None))  # type: ignore[arg-type]
+
+
 def test_after_a_flood_the_link_waits_the_longest_backoff() -> None:
     link = link_for(min_backoff=0.5, max_backoff=30)
     assert link._retry("flooded", 0.5) == (30, 1.0)

@@ -116,6 +116,11 @@ MAX_BATCH_SENDS = 5
 #: session is taken as lost. The healer answers every heartbeat, so a live
 #: healer is never silent that long.
 IDLE_HEARTBEATS = 3
+#: The longest heartbeat interval taken from Welcome, in seconds. The healer
+#: sets it, but the peer it bounds can't switch the silence check off (or
+#: stop the heartbeats that keep the send timeout watching a healer that
+#: stopped reading) by asking for 2**32 - 1.
+MAX_HEARTBEAT_SECONDS = 60
 #: The most messages the healer may send in a minute (counted in fixed
 #: windows on the monotonic clock, on the link: a new session doesn't start
 #: a new count). A healer sends about one message per heartbeat and per
@@ -465,6 +470,10 @@ class Link:
                 return "flooded"
             log.debug("heals: healer link: %s: %s", type(err).__name__, quoted(err))
         finally:
+            # Dropped, not closed: a close waits to write what the transport
+            # still holds (say, answers to PINGs of a healer that stopped
+            # reading), and keeps it in memory meanwhile.
+            _abort(channel)
             channel.close()
         # Stable once up max_backoff: a healer that ends sessions sooner can't
         # make the probe reconnect more often than the longest backoff would.
@@ -506,7 +515,7 @@ class Link:
                     treatments,
                     welcome.session_id,
                     unconfirmed=unconfirmed,
-                    idle=IDLE_HEARTBEATS * float(max(welcome.heartbeat_seconds, 1)),
+                    idle=IDLE_HEARTBEATS * _heartbeat_every(welcome),
                     leftover=leftover,
                 )
             ),
@@ -630,7 +639,7 @@ class Link:
         heartbeat (with retries) every heartbeat_seconds."""
         await self._resend_pending(out)
         max_batch = welcome.max_batch_size or 500
-        beat_every = float(max(welcome.heartbeat_seconds, 1))
+        beat_every = _heartbeat_every(welcome)
         next_flush = time.monotonic() + self.flush_every
         next_beat = time.monotonic() + beat_every
         while True:
@@ -1099,6 +1108,20 @@ def bound_frames(call: _Call, allowed: Callable[[int], bool]) -> None:
         return events
 
     connection.feed = counted_feed  # type: ignore[method-assign]
+
+
+def _abort(channel: Channel) -> None:
+    """Drops the channel's connection at once, unsent data and all."""
+    protocol = getattr(channel, "_protocol", None)
+    transport = getattr(getattr(protocol, "connection", None), "_transport", None)
+    if transport is not None:
+        transport.abort()
+
+
+def _heartbeat_every(welcome: pb.Welcome) -> float:
+    """The heartbeat interval Welcome asks for, within 1 and
+    MAX_HEARTBEAT_SECONDS seconds."""
+    return float(min(max(welcome.heartbeat_seconds, 1), MAX_HEARTBEAT_SECONDS))
 
 
 def _acknowledges(version: str) -> bool:

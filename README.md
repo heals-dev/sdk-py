@@ -107,7 +107,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   wait to go out encoded too, and are decoded one at a time as they are sent. The healer answers
   every heartbeat, so a healer silent for three heartbeat intervals is taken
   as gone: the session ends and the link reconnects, instead of reporting
-  ready while nothing arrives. Treatment results go out
+  ready while nothing arrives. The interval is the healer's, but at most
+  60 s, so it can't switch that check off; and a session's connection is
+  dropped, not closed, when it ends, so nothing waits in memory for a
+  healer that stopped reading. Treatment results go out
   before signals, and one flush sends at most the signals buffered when it
   started, so a flood of signals can't hold back results and heartbeats. A
   batch carries at most 1 MiB; a signal over 64 KiB encoded, or one that
