@@ -1,0 +1,532 @@
+"""Bounds and failure paths: undelivered results, bounded replies, fair
+flushes, poison batches, signal data, error text, thread starts, sampled
+refusal logs and the bad-signature limit."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import types
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from conftest import Signer, wait_until
+from cryptography.hazmat.primitives.asymmetric import mldsa
+from google.protobuf.struct_pb2 import Struct
+
+import heals
+from heals import _admission as adm
+from heals import _link
+from heals import _treat as heals_treat
+from heals._link import Link
+from heals._pb import probe_pb2 as pb
+from heals._treat import Executor
+
+
+def link_for(**kw: Any) -> Link:
+    return Link(addr="127.0.0.1:1", patient="p", probe_kind="sdk-py", probe_version="0", **kw)
+
+
+def nested(levels: int) -> dict[str, Any]:
+    """A dict nested `levels` deep: {"a": {"a": ... {}}}."""
+    d: dict[str, Any] = {}
+    for _ in range(levels - 1):
+        d = {"a": d}
+    return d
+
+
+class UnprintableError(Exception):
+    def __str__(self) -> str:
+        raise ValueError("can't render")
+
+
+def executor(signer: Signer, remedies: dict[str, heals.Remedy], **kw: Any) -> Executor:
+    return Executor(
+        patient="payments",
+        keys=adm.read_pinned([signer.path]),
+        remedies=remedies,
+        per_minute=kw.pop("per_minute", 1000),
+        timeout=kw.pop("timeout", 1.0),
+        **kw,
+    )
+
+
+def counter() -> tuple[list[int], heals.Remedy]:
+    state = [0]
+
+    def apply(_p: heals.Params) -> int:
+        state[0] += 1
+        return 1
+
+    def rollback(by: int) -> None:
+        state[0] -= by
+
+    return state, heals.Remedy(name="bump", description="d", apply=apply, rollback=rollback)
+
+
+# ---- Receive limit ----------------------------------------------------------
+
+
+def test_a_message_over_64_kib_ends_the_session(serve) -> None:
+    assert _link.MAX_RECV_BYTES == 64 << 10
+    s = serve("large")
+    p = heals.Probe(heals.Config(patient="payments", healer=s.addr, min_backoff=0.02))
+    p.start()
+    try:
+        s.healer.next("hello", 15)
+        s.healer.next("hello", 15)
+    finally:
+        p.stop()
+
+
+# ---- Undelivered results ----------------------------------------------------
+
+
+def test_a_result_finished_after_its_session_ended_is_handed_on() -> None:
+    """The session ends while the step runs: the result can't go out, so it
+    is handed to the undelivered path (which rolls an applied step back)."""
+    started, after = threading.Event(), threading.Event()
+    lost: list[pb.TreatmentResult] = []
+
+    def treat(_envelope: pb.SignedEnvelope, _session: str, _live: Any) -> pb.TreatmentResult:
+        started.set()
+        after.wait(5)
+        return pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_APPLIED, undo_ref="u1")
+
+    link = link_for(treat=treat, undelivered=lost.append)
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+
+    class Call:
+        sent = False
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            if not self.sent:
+                self.sent = True
+                return request
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            return None
+
+        async def send_message(self, _msg: pb.ProbeMessage) -> None:
+            return None
+
+    async def run() -> None:
+        welcome = pb.Welcome(session_id="s-1", heartbeat_seconds=60)
+        await link._serve(Call(), welcome, asyncio.Queue())  # type: ignore[arg-type]
+
+    asyncio.run(run())
+    after.set()
+    wait_until(lambda: lost)
+    assert lost[0].undo_ref == "u1"
+    wait_until(lambda: link.stats().treating == 0)
+
+
+def test_a_result_queued_but_not_sent_when_its_session_ends_is_handed_on() -> None:
+    lost: list[pb.TreatmentResult] = []
+    stuck = asyncio.Event()
+
+    def treat(_envelope: pb.SignedEnvelope, _session: str, _live: Any) -> pb.TreatmentResult:
+        return pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_APPLIED, undo_ref="u2")
+
+    link = link_for(treat=treat, undelivered=lost.append, flush_every=60)
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+
+    class Call:
+        sent = False
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            if not self.sent:
+                self.sent = True
+                return request
+            # The result is queued behind the stuck send.
+            while not any(m.WhichOneof("body") == "treatment_result" for m in out._queue):  # type: ignore[attr-defined]
+                await asyncio.sleep(0.01)
+            return None
+
+        async def send_message(self, _msg: pb.ProbeMessage) -> None:
+            await stuck.wait()  # the healer stopped reading
+
+    async def run() -> None:
+        out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))
+        welcome = pb.Welcome(session_id="s-1", heartbeat_seconds=60)
+        await link._serve(Call(), welcome, out)  # type: ignore[arg-type]
+
+    asyncio.run(run())
+    wait_until(lambda: lost)
+    assert lost[0].undo_ref == "u2"
+
+
+def test_an_undelivered_applied_step_is_rolled_back_here(signer) -> None:
+    state, bump = counter()
+    ex = executor(signer, {"bump": bump})
+    result = ex.handle(signer.sign(), "s-1")
+    assert (result.outcome, state[0]) == (pb.OUTCOME_APPLIED, 1)
+    ex.undelivered(result)
+    assert state[0] == 0
+    # The undo is used up: a rollback the healer might still send is refused.
+    back = ex.handle(signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=result.undo_ref), "s-1")
+    assert back.reject_reason == pb.REJECT_REASON_INVALID_PARAMS
+
+
+def test_an_undelivered_step_is_not_rolled_back_with_the_kill_switch_on(signer) -> None:
+    state, bump = counter()
+    ex = executor(signer, {"bump": bump})
+    result = ex.handle(signer.sign(), "s-1")
+    ex.set_kill_switch(True)
+    ex.undelivered(result)
+    assert state[0] == 1
+
+
+def test_a_result_whose_send_failed_is_logged_not_rolled_back(caplog) -> None:
+    lost: list[pb.TreatmentResult] = []
+    link = link_for(undelivered=lost.append)
+
+    class Broken:
+        async def send_message(self, _msg: pb.ProbeMessage) -> None:
+            raise ConnectionError("reset")
+
+    async def run() -> None:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+        r = pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_APPLIED, undo_ref="u3")
+        out.put_nowait(pb.ProbeMessage(treatment_result=r))
+        await link._send(Broken(), out)  # type: ignore[arg-type]
+
+    with caplog.at_level(logging.WARNING, "heals"), pytest.raises(ConnectionError):
+        asyncio.run(run())
+    assert "u3" in caplog.text
+    assert not lost
+
+
+# ---- Bounded replies, results first, fair flush -----------------------------
+
+
+def test_replies_waiting_to_go_out_are_bounded() -> None:
+    """A healer that sends treatments but stops reading: the in-flight slots
+    stay taken until each result is queued, so no more work starts."""
+    calls: list[int] = []
+
+    def treat(_envelope: pb.SignedEnvelope, _session: str, _live: Any) -> pb.TreatmentResult:
+        calls.append(1)
+        return pb.TreatmentResult(treatment_id="x" * 1000, outcome=pb.OUTCOME_REJECTED)
+
+    link = link_for(treat=treat, max_in_flight=2)
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+
+    class Call:
+        async def recv_message(self) -> pb.HealerMessage | None:
+            await asyncio.sleep(0.001)
+            return request
+
+        async def send_message(self, _msg: pb.ProbeMessage) -> None:
+            await asyncio.Event().wait()
+
+    async def run() -> None:
+        welcome = pb.Welcome(session_id="s-1", heartbeat_seconds=60)
+        serve = asyncio.create_task(link._serve(Call(), welcome, asyncio.Queue(1)))  # type: ignore[arg-type]
+        await asyncio.sleep(0.5)
+        serve.cancel()
+        await asyncio.gather(serve, return_exceptions=True)
+
+    asyncio.run(run())
+    # Two running, then one result in the stuck send and one in the queue
+    # free two slots once; after that every slot waits on the full queue.
+    assert len(calls) <= 4
+
+
+def test_results_go_out_before_signals() -> None:
+    out = _link._Outbound(8)
+    out.put_nowait(pb.ProbeMessage(signals=pb.SignalBatch()))
+    out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))
+    out.put_nowait(pb.ProbeMessage(treatment_result=pb.TreatmentResult(treatment_id="t")))
+    assert out.qsize() == 3
+    assert out.get_nowait().WhichOneof("body") == "treatment_result"
+    assert out.get_nowait().WhichOneof("body") == "signals"
+    assert out.full() is False
+
+
+def test_a_flush_sends_only_what_was_buffered_when_it_started() -> None:
+    """Signals that keep coming can't keep one flush going for good."""
+    link = link_for()
+    for i in range(5):
+        link.enqueue(pb.Signal(id=str(i)))
+
+    class Refilling(asyncio.Queue[pb.ProbeMessage]):
+        async def put(self, item: pb.ProbeMessage) -> None:
+            if self.qsize() < 50:  # bounded, so a flush that never ends shows up
+                link.enqueue(pb.Signal(id="more"))
+            await super().put(item)
+
+    out = Refilling()
+
+    async def run() -> None:
+        await asyncio.wait_for(link._flush(out, 1), 2)
+
+    asyncio.run(run())
+    assert out.qsize() == 5
+    assert link.stats().buffered == 5
+
+
+# ---- Poison batches and signal data -----------------------------------------
+
+
+def test_a_signal_that_nests_too_deep_for_its_batch_is_dropped() -> None:
+    """Data nested just within protobuf's depth limit on its own is past it
+    inside a batch: dropped when buffered, never kept to fail every session."""
+    data = heals_struct(nested(34))
+    deep = pb.Signal(id="deep", data=data)
+    deep.SerializeToString()  # fine on its own
+    link = link_for()
+    link.enqueue(deep)
+    link.enqueue(pb.Signal(id="ok"))
+    assert link.stats().dropped == 1
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))
+    batch = out.get_nowait().signals
+    assert [s.id for s in batch.signals] == ["ok"]
+
+
+def heals_struct(value: dict[str, Any]) -> Struct:
+    s = Struct()
+    s.update(value)
+    return s
+
+
+def test_a_batch_that_cant_be_encoded_is_dropped_not_sent(monkeypatch) -> None:
+    link = link_for()
+    link._acks = True
+    link.enqueue(pb.Signal(id="a"))
+    real = pb.ProbeMessage
+
+    def failing(**kw: Any) -> Any:
+        if "signals" in kw:
+            raise ValueError("can't encode")
+        return real(**kw)
+
+    monkeypatch.setattr(_link.pb, "ProbeMessage", failing)
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))
+    monkeypatch.setattr(_link.pb, "ProbeMessage", real)
+    assert out.empty()
+    assert link.stats().pending == 0
+    assert link.stats().dropped == 1
+
+
+def test_signal_data_is_bounded_in_depth_and_errors_are_heals_errors() -> None:
+    p = heals.Probe(heals.Config(patient="payments", healer="127.0.0.1:1"))
+    p.signal("crash", "w", data=nested(16))
+    for data in (
+        nested(17),
+        {"l": [[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]},
+        nested(5000),
+        {"n": 10**400},
+        {"x": object()},
+    ):
+        with pytest.raises(heals.HealsError):
+            p.signal("crash", "w", data=data)
+    assert p.status().buffered == 1
+
+
+def test_nul_in_signal_text_becomes_a_replacement_character() -> None:
+    p = heals.Probe(heals.Config(patient="payments", healer="127.0.0.1:1"))
+    p.signal("cr\x00sh", "w\x00", "s\x00", data={"k\x00": ["v\x00", {"n": "\x00"}]})
+    sig = p._link._buf[-1]
+    assert "\x00" not in sig.type + sig.source + sig.subject
+    assert sig.source == "w�"
+    assert "k�" in sig.data
+    assert sig.data["k�"][0] == "v�"
+    assert sig.data["k�"][1]["n"] == "�"
+
+
+SENDS = 5  # MAX_BATCH_SENDS, the same in every heals SDK
+
+
+def test_a_pending_batch_is_given_up_after_max_sends() -> None:
+    assert _link.MAX_BATCH_SENDS == SENDS
+    link = link_for()
+    link._acks = True
+    link.enqueue(pb.Signal(id="poison"))
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))  # send 1
+    for _ in range(SENDS - 1):  # sends 2 to 5, after reconnects
+        asyncio.run(link._resend_pending(out))
+    assert out.qsize() == SENDS
+    assert link.stats().pending == 1
+    asyncio.run(link._resend_pending(out))  # a 6th send: given up instead
+    assert out.qsize() == SENDS
+    assert link.stats().pending == 0
+    assert link.stats().dropped == 1
+
+
+def test_retries_count_towards_max_sends() -> None:
+    link = link_for()
+    link._acks = True
+    link.enqueue(pb.Signal(id="poison"))
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))
+    batch_id = out.get_nowait().signals.batch_id
+    for _ in range(SENDS):
+        link._ack(pb.BatchAck(batch_id=batch_id, retry=True))
+        asyncio.run(link._resend_retries(out))
+    assert link.stats().pending == 0
+    assert link.stats().dropped == 1
+
+
+# ---- Error text ---------------------------------------------------------------
+
+
+def test_a_lone_surrogate_in_a_remedy_error_is_still_a_failure(signer) -> None:
+    def boom(_p: heals.Params) -> None:
+        raise RuntimeError("bad \ud800 data")
+
+    ex = executor(
+        signer, {"boom": heals.Remedy(name="boom", description="d", apply=boom, rollback=print)}
+    )
+    result = ex.handle(signer.sign(remedy="boom"), "s-1")
+    assert result.outcome == pb.OUTCOME_FAILED
+    assert result.detail.startswith("RuntimeError: bad \ufffd")
+    assert "\ud800" not in result.detail
+    result.SerializeToString()
+
+
+def test_an_error_whose_text_cant_be_rendered_is_a_failure_not_success(signer) -> None:
+    def boom(_p: heals.Params) -> None:
+        raise UnprintableError
+
+    def refuse(_p: heals.Params) -> None:
+        raise UnprintableError
+
+    remedies = {
+        "boom": heals.Remedy(name="boom", description="d", apply=boom, rollback=boom),
+        "check": heals.Remedy(
+            name="check", description="d", apply=lambda _p: 1, rollback=print, validate=refuse
+        ),
+    }
+    ex = executor(signer, remedies)
+    result = ex.handle(signer.sign(remedy="boom"), "s-1")
+    assert (result.outcome, result.detail) == (pb.OUTCOME_FAILED, "UnprintableError")
+    refused = ex.handle(signer.sign(remedy="check"), "s-1")
+    assert refused.reject_reason == pb.REJECT_REASON_INVALID_PARAMS
+
+
+def test_crash_with_an_error_that_cant_be_rendered_still_reports() -> None:
+    p = heals.Probe(heals.Config(patient="payments", healer="127.0.0.1:1"))
+    p.crash("w", "s", UnprintableError())
+    assert p._link._buf[-1].data["reason"] == "UnprintableError"
+
+
+def test_an_exception_after_the_remedy_started_is_failed_not_rejected(signer, monkeypatch) -> None:
+    _, bump = counter()
+    ex = executor(signer, {"bump": bump})
+
+    def broken(*_a: Any) -> Any:
+        raise RuntimeError("after the remedy")
+
+    monkeypatch.setattr(ex, "_run", broken)
+    result = ex.handle(signer.sign(), "s-1")
+    assert (result.outcome, result.treatment_id) == (pb.OUTCOME_FAILED, "t1")
+
+
+# ---- Thread starts ------------------------------------------------------------
+
+
+def test_a_treatment_thread_that_cant_start_frees_its_slot(monkeypatch) -> None:
+    class NoThread:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    link = link_for(treat=lambda *_a: pb.TreatmentResult(), max_in_flight=1)
+    monkeypatch.setattr(_link, "threading", types.SimpleNamespace(Thread=NoThread))
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+
+    class Call:
+        n = 0
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            self.n += 1
+            return request if self.n <= 2 else None
+
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._read(Call(), out, set(), "s-1"))  # type: ignore[arg-type]
+    assert link.stats().treating == 0
+    reasons = [out.get_nowait().treatment_result.reject_reason for _ in range(2)]
+    assert reasons == [pb.REJECT_REASON_RATE_LIMITED] * 2
+
+
+def test_a_remedy_thread_that_cant_start_fails_and_frees_its_slot(signer, monkeypatch) -> None:
+    state, bump = counter()
+    ex = executor(signer, {"bump": bump}, max_overrunning=1)
+    applied = ex.handle(signer.sign(), "s-1")
+
+    def no_thread(_work: Any) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(heals_treat, "_spawn", no_thread)
+    result = ex.handle(signer.sign(), "s-1")
+    assert result.outcome == pb.OUTCOME_FAILED
+    assert result.detail.startswith("could not start")
+    assert ex._running == 0
+    rollback = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
+    assert ex.handle(rollback, "s-1").outcome == pb.OUTCOME_FAILED
+    monkeypatch.undo()
+    # The rollback never started: its undo is still there.
+    again = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
+    assert ex.handle(again, "s-1").outcome == pb.OUTCOME_ROLLED_BACK
+    assert state[0] == 0
+
+
+# ---- Refusals: sampled logs, the bad-signature limit ---------------------------
+
+
+def test_refusals_are_logged_sampled(signer, caplog) -> None:
+    _, bump = counter()
+    ex = executor(signer, {"bump": bump})
+    env = signer.sign(patient="checkout")
+    with caplog.at_level(logging.WARNING, "heals"):
+        for _ in range(250):
+            ex.handle(env, "s-1")
+    refused = [r for r in caplog.records if "refused" in r.getMessage()]
+    assert len(refused) == 3  # the 1st, 100th and 200th
+
+
+def test_busy_refusals_are_logged_sampled(caplog, monkeypatch) -> None:
+    link = link_for()
+    monkeypatch.setattr(link, "_admit_in_flight", lambda: False)
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+
+    class Call:
+        n = 0
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            self.n += 1
+            return request if self.n <= 150 else None
+
+    with caplog.at_level(logging.WARNING, "heals"):
+        asyncio.run(link._read(Call(), asyncio.Queue(), set(), "s-1"))  # type: ignore[arg-type]
+    assert len([r for r in caplog.records if "in flight" in r.getMessage()]) == 2
+
+
+def test_after_max_bad_signatures_steps_are_refused_unchecked(signer, monkeypatch) -> None:
+    now = [datetime.now(UTC)]
+    state, bump = counter()
+    ex = executor(signer, {"bump": bump}, now=lambda: now[0])
+    other = mldsa.MLDSA87PrivateKey.generate()
+    for _ in range(heals_treat.MAX_BAD_SIGNATURES):
+        bad = ex.handle(signer.envelope(signer.step(), key=other), "s-1")
+        assert bad.reject_reason == pb.REJECT_REASON_BAD_SIGNATURE
+    checked: list[int] = []
+    verify = adm.verify
+    monkeypatch.setattr(adm, "verify", lambda *a: checked.append(1) or verify(*a))
+    good = signer.sign()
+    assert ex.handle(good, "s-1").reject_reason == pb.REJECT_REASON_RATE_LIMITED
+    assert not checked
+    assert state[0] == 0
+    now[0] += timedelta(minutes=1, seconds=1)
+    assert ex.handle(
+        signer.sign(issued=now[0], expires=now[0] + timedelta(seconds=60)), "s-1"
+    ).outcome == (pb.OUTCOME_APPLIED)

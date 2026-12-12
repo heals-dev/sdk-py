@@ -70,20 +70,30 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   bytes, and the probe drops a Welcome whose session id doesn't start with
   their hex: a step signed for one connection never runs on another, whoever
   answers as the healer. Connecting (TCP and TLS) and the Welcome each have a
-  10 s deadline, a message from the healer may be at most 4 MiB, and one
+  10 s deadline, a message from the healer may be at most 64 KiB (its
+  treatment steps are a few KiB; the bound keeps what one unverified
+  message makes the probe decode small), and one
   that can't be sent to the healer within 30 s (a healer that stops reading)
   ends the session, so the probe reconnects. Text from the healer (a refusal,
   a session id, a treatment id) is logged quoted and cut to 200 characters,
   so it can't forge log lines.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
   acknowledges them (protocol 1.2 and later; this SDK speaks 1.3), then sent again after a reconnect. At most
-  64 batches wait; past that the oldest is given up and reported as dropped.
-  Everything for the healer goes through one bounded queue to one sender, so a
-  slow healer holds signals in the bounded buffer (`max_buffer`) rather than
-  growing memory. A batch carries at most 1 MiB; a signal over 64 KiB
-  encoded is dropped and counted as it is reported, so none is held while
-  the healer is unreachable. Text is made valid UTF-8 (a lone surrogate
-  becomes U+FFFD) and bounded, so one bad string can't stop the link.
+  64 batches wait; past that the oldest is given up and reported as dropped,
+  and so is a batch sent 5 times without an ack, so one the healer can't take
+  never blocks the link for good. Everything for the healer goes through one
+  bounded queue to one sender, so a slow healer holds signals in the bounded
+  buffer (`max_buffer`) rather than growing memory. Treatment results go out
+  before signals, and one flush sends at most the signals buffered when it
+  started, so a flood of signals can't hold back results and heartbeats. A
+  batch carries at most 1 MiB; a signal over 64 KiB encoded, or one that
+  can't be encoded inside its batch, is dropped and counted as it is
+  reported, so none is held while the healer is unreachable. Text is made
+  valid UTF-8 (a lone surrogate becomes U+FFFD), NUL becomes U+FFFD, and text
+  is bounded, so one bad string can't stop the link. Signal data may nest 16
+  levels deep (the data object is level 1); deeper data, numbers out of a
+  double's range and anything not JSON-like raise `HealsError`, the only
+  error `signal()` and `report()` raise for bad data.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only if you add it to `allowed_algorithms`), this patient, not
@@ -95,13 +105,32 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   session ends is refused, never run), a registered remedy, the
   kill switch off (`probe.set_kill_switch`, which never waits for a running
   step, and is read again right before the remedy runs), within the rate limit (6 a minute), and the remedy's own `validate`,
-  which runs within the same deadline as the remedy.
+  which runs within the same deadline as the remedy. Refusals are logged
+  sampled (the first, then every 100th, with the count). After 10 bad
+  signatures in a minute, further steps are refused `rate_limited` without
+  checking their signature until the minute has passed.
 - **Treatments in flight are bounded** (`max_treatments_in_flight`, 4 by
   default); a request beyond that is answered REJECTED `rate_limited` at once.
-  Steps run one at a time.
+  A treatment keeps its slot until its result is queued for the healer, so
+  results waiting to go out are bounded too, and a healer that stops reading
+  stops the probe reading. Steps run one at a time. A treatment thread that
+  can't be started is refused `rate_limited`; nothing ran.
+- **A result that can't reach the healer is not lost silently.** The healer
+  takes a step's result only on the session it sent the step on; if that
+  session ends before the result goes out (while the step runs, or before
+  the queued result is sent), the probe logs it with its undo_ref, and rolls
+  an applied step back here when its remedy can be undone and the kill
+  switch is off: the healer marks the step unknown and freezes the patient
+  for a person to look at, and without the undo_ref it can't roll back
+  itself. A result whose send failed may have reached the healer: it is
+  logged, not rolled back. Results are not sent again after a reconnect.
 - **A remedy runs with a deadline** (10 s by default) in a thread of its own. A
   remedy that raises or overruns is reported to the healer as failed; it never
-  takes the service down. A remedy is never started once its deadline has
+  takes the service down. Its error text goes out valid UTF-8 and cut to 200
+  characters; an error whose text can't be rendered is reported by its type
+  name, and anything that goes wrong once a remedy has started is a failure,
+  never a refusal. A remedy thread that can't be started fails the step, and
+  a rollback that never started keeps its undo. A remedy is never started once its deadline has
   passed, and a coroutine remedy is cancelled at its deadline. Undo data
   stays here; the healer only holds an opaque reference, which is used up
   when its rollback starts, so even a rollback that fails or overruns never

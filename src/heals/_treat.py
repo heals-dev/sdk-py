@@ -13,6 +13,23 @@ be set while a step runs. An undo is used up when its rollback starts.
 Undo values are bounded: at most ``MAX_UNDO`` are kept, each for at most
 ``UNDO_TTL``. Past either bound the oldest is forgotten, and a rollback of a
 forgotten ref is refused (``invalid_params``, as for any unknown undo_ref).
+
+A remedy's error text goes out valid UTF-8 and cut to 200 characters; an
+error whose text can't be rendered is reported by its type name, and is
+still a failure. Anything that goes wrong after a remedy started is FAILED,
+never REJECTED. A thread that can't be started fails the step ("could not
+start"); a rollback that never started keeps its undo.
+
+Refusals are logged sampled: the first, then every 100th, with the count.
+After ``MAX_BAD_SIGNATURES`` bad signatures in a minute, further steps are
+refused ``rate_limited`` without checking their signature, until the minute
+has passed.
+
+A step applied whose result never reached the healer (its session ended
+first; see ``undelivered``) is rolled back here, when its remedy can be
+undone and the kill switch is off: the healer takes a result only on the
+session it sent the step on, marks the step unknown and freezes the
+patient, and without the undo_ref it can't roll back itself.
 """
 
 from __future__ import annotations
@@ -34,6 +51,7 @@ from google.protobuf.message import DecodeError
 from . import _admission as adm
 from ._logtext import quoted
 from ._pb import probe_pb2 as pb
+from ._text import describe
 from ._types import Params, Remedy, Reversibility
 
 log = logging.getLogger("heals")
@@ -43,6 +61,12 @@ MAX_UNDO = 1000
 #: How long an undo value is kept. The healer rolls back within its settle
 #: window, minutes after the apply.
 UNDO_TTL = timedelta(hours=24)
+#: Bad signatures in a minute past which steps are refused unchecked.
+MAX_BAD_SIGNATURES = 10
+
+
+class _StartError(Exception):
+    """A remedy's thread could not be started: nothing ran."""
 
 
 @dataclass
@@ -92,6 +116,9 @@ class Executor:
         # empty store) can't readmit a step that already ran.
         self._started = now()
         self._recent: list[datetime] = []
+        # When steps with a bad signature came, within the last minute.
+        self._bad: list[datetime] = []
+        self._refused = 0
         # Oldest first (insertion order), bounded by count and age.
         self._undo: dict[str, _Undo] = {}
         self._max_undo = max_undo if max_undo > 0 else MAX_UNDO
@@ -122,10 +149,14 @@ class Executor:
         reach the healer."""
         with self._lock:
             if not live():
-                log.warning("heals: treatment refused: its session ended")
-                return rejected(envelope, None, adm.Reason.REPLAY)
+                return self._refuse(envelope, None, adm.Reason.REPLAY, "its session ended")
             now = self._now()
             self._prune(now)
+            # A flood of bad signatures is refused without checking each one.
+            if len(self._bad) >= MAX_BAD_SIGNATURES:
+                return self._refuse(
+                    envelope, None, adm.Reason.RATE_LIMITED, "too many bad signatures"
+                )
             params: dict[str, Any] = {}
 
             def validate(step: pb.TreatmentStep) -> None:
@@ -153,19 +184,27 @@ class Executor:
             if step is not None and adm.spends_nonce(step, reason):
                 self._nonces[step.nonce] = step.expires_at.ToDatetime(tzinfo=UTC) + adm.SKEW
             if reason is not None or step is None:
-                log.warning("heals: treatment refused: %s", reason)
-                return rejected(envelope, step, reason or adm.Reason.BAD_SIGNATURE)
+                reason = reason or adm.Reason.BAD_SIGNATURE
+                if reason == adm.Reason.BAD_SIGNATURE:
+                    self._bad.append(now)
+                return self._refuse(envelope, step, reason)
             self._recent.append(now)
             # Validation may have taken a while: the switch is read again
             # right before the remedy (or rollback) runs.
             if self._kill.is_set():
-                log.warning("heals: treatment refused: %s", adm.Reason.KILL_SWITCH)
-                return rejected(envelope, step, adm.Reason.KILL_SWITCH)
+                return self._refuse(envelope, step, adm.Reason.KILL_SWITCH)
             # So may the session have ended.
             if not live():
-                log.warning("heals: treatment refused: its session ended")
-                return rejected(envelope, step, adm.Reason.REPLAY)
-            result = self._run(step, params)
+                return self._refuse(envelope, step, adm.Reason.REPLAY, "its session ended")
+            try:
+                result = self._run(step, params)
+            except Exception as err:  # noqa: BLE001 - the remedy may have run: failed, not refused
+                result = pb.TreatmentResult(
+                    treatment_id=step.treatment_id,
+                    step_index=step.step_index,
+                    outcome=pb.OUTCOME_FAILED,
+                    detail=describe(err),
+                )
             log.info(
                 "heals: treatment %s step %d %s %s: %s",
                 quoted(step.treatment_id),
@@ -176,6 +215,57 @@ class Executor:
             )
             return result
 
+    def _refuse(
+        self,
+        envelope: pb.SignedEnvelope,
+        step: pb.TreatmentStep | None,
+        reason: adm.Reason,
+        why: str = "",
+    ) -> pb.TreatmentResult:
+        """A REJECTED result, logged sampled: the first refusal, then every
+        100th, so a peer can't flood the log."""
+        self._refused += 1
+        if self._refused == 1 or self._refused % 100 == 0:
+            log.warning(
+                "heals: treatment refused: %s%s (%d refused so far)",
+                reason,
+                f" ({why})" if why else "",
+                self._refused,
+            )
+        return rejected(envelope, step, reason)
+
+    def undelivered(self, result: pb.TreatmentResult) -> None:
+        """A step applied here whose result never reached the healer: rolled
+        back now, when its remedy can be undone and the kill switch is off.
+        The healer can't: it never learned the undo_ref."""
+        if result.outcome != pb.OUTCOME_APPLIED or not result.undo_ref:
+            return
+        with self._lock:
+            kept = self._undo.get(result.undo_ref)
+            remedy = self._remedies.get(kept.remedy) if kept else None
+            if kept is None or remedy is None or remedy.rollback is None:
+                log.warning("heals: undo_ref %s can't be rolled back here", result.undo_ref)
+                return
+            if remedy.reversibility == Reversibility.FORWARD_ONLY:
+                log.warning("heals: undo_ref %s is forward only; not rolled back", result.undo_ref)
+                return
+            if self._kill.is_set():
+                log.warning("heals: undo_ref %s not rolled back: kill switch on", result.undo_ref)
+                return
+            rollback, undo_value = remedy.rollback, kept.undo
+            del self._undo[result.undo_ref]
+            try:
+                err, _ = self._deadline(lambda left: self._call(rollback, undo_value, left))
+            except _StartError as failed:
+                self._undo[result.undo_ref] = kept
+                err = str(failed)
+            if err is None:
+                log.warning("heals: undo_ref %s rolled back locally", result.undo_ref)
+            else:
+                log.warning(
+                    "heals: undo_ref %s: local rollback failed: %s", result.undo_ref, quoted(err)
+                )
+
     def _validate(self, step: pb.TreatmentStep, params: Params) -> None:
         remedy = self._remedies[step.remedy]
         if step.action == pb.ACTION_APPLY:
@@ -183,7 +273,10 @@ class Executor:
                 # Within the deadline, in a thread of its own like the remedy:
                 # a hung validate fails the step instead of holding the probe.
                 check = remedy.validate
-                err, _ = self._deadline(lambda left: self._call(check, params, left))
+                try:
+                    err, _ = self._deadline(lambda left: self._call(check, params, left))
+                except _StartError as failed:
+                    err = str(failed)
                 if err is not None:
                     raise ValueError(err)
             return
@@ -209,14 +302,22 @@ class Executor:
                 rollback = remedy.rollback
                 # The undo is used up when its rollback starts, whatever the
                 # outcome: one that fails or overruns can't run a second time.
-                undo_value = self._undo.pop(ref).undo
-                err, _ = self._deadline(lambda left: self._call(rollback, undo_value, left))
+                kept = self._undo.pop(ref)
+                try:
+                    err, _ = self._deadline(lambda left: self._call(rollback, kept.undo, left))
+                except _StartError as failed:
+                    # It never started: the undo stays for another try.
+                    self._undo[ref] = kept
+                    err = str(failed)
                 if err is None:
                     result.outcome = pb.OUTCOME_ROLLED_BACK
                 else:
                     result.outcome, result.detail = pb.OUTCOME_FAILED, err
         else:
-            err, undo = self._deadline(lambda left: self._call(remedy.apply, params, left))
+            try:
+                err, undo = self._deadline(lambda left: self._call(remedy.apply, params, left))
+            except _StartError as failed:
+                err, undo = str(failed), None
             if err is None:
                 ref = secrets.token_hex(16)
                 while len(self._undo) >= self._max_undo:
@@ -231,7 +332,7 @@ class Executor:
     def _deadline(self, fn: Callable[[float], Any]) -> tuple[str | None, Any]:
         """Runs fn(seconds left) in a thread of its own, within the deadline:
         (error text or None, value). fn is not started once the deadline has
-        passed."""
+        passed. Raises _StartError when the thread can't be started."""
         deadline = time.monotonic() + self._timeout
         with self._run_lock:
             if self._running >= self._max_overrunning:
@@ -254,18 +355,27 @@ class Executor:
                 # KeyboardInterrupt, GeneratorExit or a CancelledError from an
                 # await of its own has failed, not succeeded. This runs in a
                 # worker thread, so re-raising would only end that thread.
-                box["err"] = _short(f"{type(err).__name__}: {err}")
+                # describe never raises: an error whose text can't be
+                # rendered is its type name, and still a failure.
+                box["err"] = describe(err)
             finally:
                 with self._run_lock:
                     self._running -= 1
                 finished.set()
 
-        _spawn(work)
+        try:
+            _spawn(work)
+        except Exception as err:  # at the thread limit: nothing ran
+            with self._run_lock:
+                self._running -= 1
+            raise _StartError("could not start: " + describe(err)) from err
         if not finished.wait(self._timeout):
             return "deadline exceeded", None
         if "err" in box:
             return box["err"], None
-        return None, box.get("value")
+        if "value" not in box:
+            return "remedy ended without a result", None
+        return None, box["value"]
 
     @staticmethod
     def _call(fn: Callable[..., Any], arg: Any, left: float) -> Any:
@@ -278,6 +388,7 @@ class Executor:
     def _prune(self, now: datetime) -> None:
         self._nonces = {n: until for n, until in self._nonces.items() if until >= now}
         self._recent = [t for t in self._recent if now - t < timedelta(minutes=1)]
+        self._bad = [t for t in self._bad if now - t < timedelta(minutes=1)]
         self._undo = {r: u for r, u in self._undo.items() if now - u.at < self._undo_ttl}
 
 
@@ -308,7 +419,3 @@ def rejected(
         outcome=pb.OUTCOME_REJECTED,
         reject_reason=reason.wire(),
     )
-
-
-def _short(text: str) -> str:
-    return text[:200]

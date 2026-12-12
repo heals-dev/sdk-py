@@ -49,6 +49,7 @@ from . import _admission, _tls
 from ._fingerprint import fingerprint
 from ._link import PROTOCOL_VERSION, Link
 from ._pb import probe_pb2 as pb
+from ._text import clean, describe
 from ._treat import Executor
 from ._types import BlastRadius, Domain, HealsError, Params, Remedy, Reversibility, Signal
 
@@ -73,6 +74,10 @@ __all__ = [
 VERSION = "0.1.0"
 
 _SEVERITIES = ("debug", "info", "warning", "error", "critical")
+
+#: The deepest signal data may nest: the data object is level 1, and each
+#: object or list in it one more. Deeper data is refused (HealsError).
+MAX_DATA_DEPTH = 16
 
 
 @dataclass
@@ -155,6 +160,7 @@ class Probe:
             server_name=config.server_name,
             remedies=self._descriptors,
             treat=self._treat,
+            undelivered=self._undelivered,
             max_buffer=config.max_buffer,
             flush_every=config.flush_every,
             min_backoff=config.min_backoff,
@@ -242,12 +248,16 @@ class Probe:
 
     def crash(self, source: str, subject: str = "", error: BaseException | None = None) -> None:
         """Reports a crash of source about subject, with the error's text as the
-        reason (cut to 200 characters)."""
-        reason = "" if error is None else f"{type(error).__name__}: {error}"[:200]
+        reason (cut to 200 characters; an error whose text can't be rendered
+        gives its type name)."""
+        reason = "" if error is None else describe(error)
         self.signal("crash", source, subject, "error", {"reason": reason})
 
     def report(self, signal: Signal) -> None:
-        """Reports a Signal."""
+        """Reports a Signal. Raises HealsError, and only that, for a signal
+        that can't be sent: no kind or source, an unknown severity, or data
+        that isn't JSON-like (other values, numbers out of a double's range,
+        nesting deeper than MAX_DATA_DEPTH)."""
         self._link.enqueue(self._wire(signal))
 
     def _wire(self, s: Signal) -> pb.Signal:
@@ -259,30 +269,37 @@ class Probe:
             raise HealsError(msg)
         data = Struct()
         try:
-            data.update(_clean(dict(s.data)))
-        except (TypeError, ValueError) as err:
-            msg = f"heals: signal data must be JSON-like: {err}"
+            data.update(_clean(dict(s.data), 1))
+        except Exception as err:  # one documented error for bad data
+            msg = f"heals: signal data must be JSON-like: {describe(err)}"
             raise HealsError(msg) from err
         at = Timestamp()
         at.FromDatetime(s.at or datetime.now(UTC))
         # Protobuf strings must be valid UTF-8: a lone surrogate would make
-        # every batch it sits in fail to encode. Bad characters become U+FFFD.
+        # every batch it sits in fail to encode. Bad characters, and NUL,
+        # become U+FFFD.
         source, subject = _text(s.source, 200), _text(s.subject, 200)
+        kind = _text(s.kind, len(s.kind))
         return pb.Signal(
             id=secrets.token_hex(16),
             source=source,
-            type="heals.signal." + _text(s.kind, 200),
+            type="heals.signal." + kind[:200],
             subject=subject,
             time=at,
             data=data,
             patient=self._cfg.patient,
             severity=cast("pb.Severity", pb.Severity.Value("SEVERITY_" + s.severity.upper())),
-            fingerprint=fingerprint(self._cfg.patient, s.kind, source, subject),
+            fingerprint=fingerprint(self._cfg.patient, kind, source, subject),
         )
 
     def _descriptors(self) -> list[pb.RemedyDescriptor]:
         with self._lock:
             return [self._remedies[n].descriptor() for n in sorted(self._remedies)]
+
+    def _undelivered(self, result: pb.TreatmentResult) -> None:
+        executor = self._executor
+        if executor is not None:
+            executor.undelivered(result)
 
     def _treat(
         self, envelope: pb.SignedEnvelope, session: str, live: Callable[[], bool]
@@ -312,18 +329,25 @@ def client_tls(
 
 
 def _text(value: str, limit: int) -> str:
-    """value as valid UTF-8 text (lone surrogates become U+FFFD), cut to limit
-    characters."""
-    return value.encode("utf-8", "surrogatepass").decode("utf-8", "replace")[:limit]
+    """value as valid UTF-8 text without NUL (lone surrogates and NUL become
+    U+FFFD), cut to limit characters."""
+    return clean(value, limit)
 
 
-def _clean(value: Any) -> Any:
+def _clean(value: Any, depth: int) -> Any:
     """Every string in value (dict keys and values, at any depth) made valid
-    UTF-8 and bounded; anything else is left as it is."""
+    UTF-8 and bounded; anything else is left as it is. value is at nesting
+    level depth; past MAX_DATA_DEPTH it is refused (ValueError)."""
     if isinstance(value, str):
         return _text(value, 1000)
+    if isinstance(value, Mapping | list | tuple) and depth > MAX_DATA_DEPTH:
+        msg = f"nested deeper than {MAX_DATA_DEPTH} levels"
+        raise ValueError(msg)
     if isinstance(value, Mapping):
-        return {(_text(k, 200) if isinstance(k, str) else k): _clean(v) for k, v in value.items()}
+        return {
+            (_text(k, 200) if isinstance(k, str) else k): _clean(v, depth + 1)
+            for k, v in value.items()
+        }
     if isinstance(value, list | tuple):
-        return [_clean(v) for v in value]
+        return [_clean(v, depth + 1) for v in value]
     return value

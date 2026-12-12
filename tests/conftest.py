@@ -37,9 +37,10 @@ def wait_until(fn: Callable[[], Any], timeout: float = 5.0) -> Any:
 
 class FakeHealer(ProbeLinkBase):
     """mode: "ack" acknowledges batches, "silent" doesn't, "refuse" refuses Hello,
-    "old" welcomes like a 1.1 healer (no acks), "retry" asks once for a retry,
-    "foreign" welcomes with a session id for another connection, "mute" never
-    answers Hello, "huge" sends a message over the probe's receive limit."""
+        "old" welcomes like a 1.1 healer (no acks), "retry" asks once for a retry,
+        "foreign" welcomes with a session id for another connection, "mute" never
+        answers Hello, "huge" sends a message over the probe's receive limit,
+    "large" one of 100 KiB, under the old 4 MiB limit but over the 64 KiB one."""
 
     def __init__(self, mode: str = "ack") -> None:
         self.mode = mode
@@ -90,8 +91,9 @@ class FakeHealer(ProbeLinkBase):
                 protocol_version=version,
             )
             out.put_nowait(pb.HealerMessage(welcome=welcome))
-            if self.mode == "huge":
-                big = pb.Query(query_id="q", name="x" * (4 << 20))
+            if self.mode in ("huge", "large"):
+                size = (4 << 20) if self.mode == "huge" else (100 << 10)
+                big = pb.Query(query_id="q", name="x" * size)
                 out.put_nowait(pb.HealerMessage(query=big))
         elif kind == "signals" and self.mode in ("ack", "retry"):
             retry = self.mode == "retry" and not self._retried

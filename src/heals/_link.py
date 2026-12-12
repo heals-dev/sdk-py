@@ -11,11 +11,15 @@ acknowledges batches. Each batch carries a batch_id and stays pending until
 its BatchAck; after a reconnect pending batches are sent again, oldest
 first; an ack with retry sends the batch again at the next heartbeat. The
 healer ignores signals it already has. Pending batches are bounded: past the
-bound the oldest is given up and reported as dropped. They live in memory.
+bound the oldest is given up and reported as dropped, and so is a batch sent
+MAX_BATCH_SENDS times without an ack (one the healer can't take must not
+block the link for good). They live in memory.
 
 Everything for the healer goes through one bounded queue to one sender, so
 a slow healer pushes back on the batching (signals then wait, bounded, in
-the buffer) instead of growing the queue.
+the buffer) instead of growing the queue. Treatment results go out first,
+and one flush sends at most the signals buffered when it started, so a
+flood of signals can't hold back results and heartbeats.
 
 Each connection's Hello carries 16 fresh random bytes (probe_nonce); a
 Welcome whose session id doesn't start with their hex and a "." is not for
@@ -30,12 +34,24 @@ withholds HTTP/2 flow-control window) ends the session: the link reconnects
 after a backoff. Text from the healer is logged quoted and cut short.
 
 Treatment requests run in a thread each, at most ``max_in_flight`` at a
-time; a request beyond that is answered REJECTED rate_limited at once.
+time; a request beyond that is answered REJECTED rate_limited at once. A
+treatment holds its slot until its result is in the outbound queue, so
+results waiting to go out are bounded too, and a full queue stops the
+reading.
+
+A result can only reach the healer on the session its step came on: the
+healer takes it from no other. One that didn't go out before its session
+ended (the session ended while the step ran, or before the queued result
+was sent) is logged with its undo_ref, and an applied step is rolled back
+here (see ``Executor.undelivered``). A result whose send failed may have
+reached the healer: it is logged, and not rolled back.
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
+import concurrent.futures
 import contextlib
 import logging
 import os
@@ -71,12 +87,15 @@ CONNECT_TIMEOUT = 10.0
 WELCOME_TIMEOUT = 10.0
 #: How long one message to the healer may take to send; past it, reconnect.
 SEND_TIMEOUT = 30.0
-#: The largest message the healer may send.
-MAX_RECV_BYTES = 4 << 20
+#: The largest message the healer may send. Its treatment steps are a few
+#: KiB; this bounds what one unverified message can make the probe decode.
+MAX_RECV_BYTES = 64 << 10
 #: A signal larger than this once encoded is dropped and counted.
 MAX_SIGNAL_BYTES = 64 << 10
 #: The most a batch carries, encoded.
 MAX_BATCH_BYTES = 1 << 20
+#: How many times a batch is sent without an ack before it is given up.
+MAX_BATCH_SENDS = 5
 
 _Call = Stream[pb.ProbeMessage, pb.HealerMessage]
 
@@ -98,6 +117,30 @@ class _RefusedError(Exception):
     pass
 
 
+class _Outbound(asyncio.Queue[pb.ProbeMessage]):
+    """The bounded queue to the healer: treatment results go out before
+    everything else."""
+
+    def _init(self, maxsize: int) -> None:
+        self._queue: collections.deque[pb.ProbeMessage] = collections.deque()
+        self._first: collections.deque[pb.ProbeMessage] = collections.deque()
+
+    def _put(self, item: pb.ProbeMessage) -> None:
+        if item.WhichOneof("body") == "treatment_result":
+            self._first.append(item)
+        else:
+            self._queue.append(item)
+
+    def _get(self) -> pb.ProbeMessage:
+        return self._first.popleft() if self._first else self._queue.popleft()
+
+    def qsize(self) -> int:
+        return len(self._first) + len(self._queue)
+
+    def empty(self) -> bool:
+        return not self._first and not self._queue
+
+
 class Link:
     """Streams one patient's signals and serves the healer's treatments."""
 
@@ -113,6 +156,7 @@ class Link:
         remedies: Callable[[], Sequence[pb.RemedyDescriptor]] = list,
         treat: Callable[[pb.SignedEnvelope, str, Callable[[], bool]], pb.TreatmentResult]
         | None = None,
+        undelivered: Callable[[pb.TreatmentResult], None] | None = None,
         max_buffer: int = 1000,
         flush_every: float = 0.5,
         min_backoff: float = 0.5,
@@ -130,6 +174,7 @@ class Link:
         self._server_name = server_name
         self._remedies = remedies
         self._treat = treat
+        self._undelivered = undelivered
         self.max_buffer = max_buffer if max_buffer > 0 else 1000
         self.flush_every = flush_every if flush_every > 0 else 0.5
         self.min_backoff = min_backoff if min_backoff > 0 else 0.5
@@ -148,7 +193,9 @@ class Link:
         self._next_batch = 1
         self._pending: dict[int, pb.SignalBatch] = {}
         self._resend: set[int] = set()
+        self._sends: dict[int, int] = {}  # sends of each pending batch
         self._in_flight = 0
+        self._refused = 0
         # Sessions whose stream is being served: a treatment is told whether
         # its session still is, so one queued past its end is never run.
         self._live: set[str] = set()
@@ -244,7 +291,7 @@ class Link:
                 self._set_status("ready", welcome.session_id)
                 with self._lock:
                     self._acks = _acknowledges(welcome.protocol_version)
-                out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue(self.max_outbound)
+                out: asyncio.Queue[pb.ProbeMessage] = _Outbound(self.max_outbound)
                 await self._serve(call, welcome, out)
         except _RefusedError:
             return "refused"
@@ -274,7 +321,7 @@ class Link:
         self, call: _Call, welcome: pb.Welcome, out: asyncio.Queue[pb.ProbeMessage]
     ) -> None:
         """Until the stream ends: one sender, one reader, one clock."""
-        treatments: set[asyncio.Task[None]] = set()
+        treatments: set[asyncio.Task[Any]] = set()
         with self._lock:
             self._live.add(welcome.session_id)
         tasks = [
@@ -293,19 +340,36 @@ class Link:
             for task in (*tasks, *treatments):
                 task.cancel()
             await asyncio.gather(*tasks, *treatments, return_exceptions=True)
+            # Results queued but never sent can't reach the healer now.
+            while not out.empty():
+                msg = out.get_nowait()
+                if msg.WhichOneof("body") == "treatment_result":
+                    self._lost_soon(msg.treatment_result)
 
-    @staticmethod
-    async def _send(call: _Call, out: asyncio.Queue[pb.ProbeMessage]) -> None:
+    async def _send(self, call: _Call, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         while True:
             msg = await out.get()
-            async with asyncio.timeout(SEND_TIMEOUT):
-                await call.send_message(msg)
+            try:
+                async with asyncio.timeout(SEND_TIMEOUT):
+                    await call.send_message(msg)
+            except BaseException:
+                if msg.WhichOneof("body") == "treatment_result":
+                    r = msg.treatment_result
+                    log.warning(
+                        "heals: treatment result may not have reached the healer: "
+                        "treatment %s step %d %s undo_ref %s",
+                        quoted(r.treatment_id),
+                        r.step_index,
+                        pb.Outcome.Name(r.outcome),
+                        r.undo_ref,
+                    )
+                raise
 
     async def _read(
         self,
         call: _Call,
         out: asyncio.Queue[pb.ProbeMessage],
-        treatments: set[asyncio.Task[None]],
+        treatments: set[asyncio.Task[Any]],
         session: str,
     ) -> None:
         while (msg := await call.recv_message()) is not None:
@@ -315,17 +379,25 @@ class Link:
             elif kind == "treatment":
                 envelope = msg.treatment.envelope
                 if not self._admit_in_flight():
-                    log.warning("heals: %d treatments in flight; refused", self.max_in_flight)
+                    with self._lock:
+                        self._refused += 1
+                        n = self._refused
+                    if n == 1 or n % 100 == 0:
+                        log.warning(
+                            "heals: %d treatments in flight; refused (%d so far)",
+                            self.max_in_flight,
+                            n,
+                        )
                     busy = rejected(envelope, None, adm.Reason.RATE_LIMITED)
                     await out.put(pb.ProbeMessage(treatment_result=busy))
                     continue
-                # The worker thread starts here, not in the task: a task
-                # cancelled before its first step never runs its body, and
-                # the thread is what frees the in-flight slot.
-                done = self._start_treatment(envelope, session)
-                task = asyncio.create_task(self._reply(done, out))
-                treatments.add(task)
-                task.add_done_callback(treatments.discard)
+                try:
+                    self._start_treatment(envelope, session, out, treatments)
+                except Exception as err:  # noqa: BLE001 - at the thread limit: nothing ran
+                    self._release()
+                    log.warning("heals: treatment refused: %s", quoted(err))
+                    busy = rejected(envelope, None, adm.Reason.RATE_LIMITED)
+                    await out.put(pb.ProbeMessage(treatment_result=busy))
 
     async def _tick(self, welcome: pb.Welcome, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         """Pending batches again, then a flush every flush_every and a
@@ -353,36 +425,107 @@ class Link:
             self._in_flight += 1
             return True
 
+    def _release(self) -> None:
+        with self._lock:
+            self._in_flight -= 1
+
     def _start_treatment(
-        self, envelope: pb.SignedEnvelope, session: str
-    ) -> asyncio.Future[pb.TreatmentResult]:
+        self,
+        envelope: pb.SignedEnvelope,
+        session: str,
+        out: asyncio.Queue[pb.ProbeMessage],
+        treatments: set[asyncio.Task[Any]],
+    ) -> None:
         """Starts one treatment, which arrived on `session` (Welcome's), in a
-        thread of its own, which holds its in-flight slot until it returns
-        (a cancelled session does not free it, and can't leak it either: the
-        thread is started before anything can be cancelled)."""
+        thread of its own. The thread holds the in-flight slot until the
+        result is in the outbound queue, or handed on as undelivered: a
+        cancelled session can't leak it, and results waiting to go out stay
+        bounded. Raises when the thread can't be started."""
         loop = asyncio.get_running_loop()
-        done: asyncio.Future[pb.TreatmentResult] = loop.create_future()
 
         def work() -> None:
             try:
-                result = self._treat_one(envelope, session)
-            except Exception as err:  # noqa: BLE001 - reported, never raised
-                log.warning("heals: treatment failed: %s", quoted(err))
-                result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
+                try:
+                    result = self._treat_one(envelope, session)
+                except Exception as err:  # noqa: BLE001 - reported, never raised
+                    log.warning("heals: treatment failed: %s", quoted(err))
+                    result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
+                if not self._hand_over(loop, self._deliver(result, session, out, treatments)):
+                    self._lost(result)
             finally:
-                with self._lock:
-                    self._in_flight -= 1
-            with contextlib.suppress(RuntimeError):  # the loop is gone: the link stopped
-                loop.call_soon_threadsafe(_settle, done, result)
+                self._release()
 
         threading.Thread(target=work, daemon=True, name="heals-treatment").start()
-        return done
+
+    async def _deliver(
+        self,
+        result: pb.TreatmentResult,
+        session: str,
+        out: asyncio.Queue[pb.ProbeMessage],
+        treatments: set[asyncio.Task[Any]],
+    ) -> bool:
+        """Puts a result in its session's outbound queue: False when that
+        session has ended (or ends while it waits)."""
+        if not self._is_live(session):
+            return False
+        task = asyncio.current_task()
+        if task is not None:
+            treatments.add(task)
+            task.add_done_callback(treatments.discard)
+        await out.put(pb.ProbeMessage(treatment_result=result))
+        return True
 
     @staticmethod
-    async def _reply(
-        done: asyncio.Future[pb.TreatmentResult], out: asyncio.Queue[pb.ProbeMessage]
-    ) -> None:
-        await out.put(pb.ProbeMessage(treatment_result=await done))
+    def _hand_over(loop: asyncio.AbstractEventLoop, deliver: Coroutine[Any, Any, bool]) -> bool:
+        """Runs deliver on the link's loop from a worker thread: whether the
+        result was queued."""
+        try:
+            done = asyncio.run_coroutine_threadsafe(deliver, loop)
+        except RuntimeError:  # the loop is gone: the link stopped
+            deliver.close()
+            return False
+        while True:
+            try:
+                return done.result(timeout=1.0)
+            except TimeoutError:
+                if loop.is_closed():
+                    return False
+            except concurrent.futures.CancelledError, asyncio.CancelledError:
+                return False
+
+    def _lost(self, result: pb.TreatmentResult) -> None:
+        """A result that never went out on its session: logged, and an
+        applied step handed on to be rolled back here."""
+        if result.outcome == pb.OUTCOME_REJECTED:
+            log.debug("heals: refusal not delivered: its session ended")
+            return
+        log.warning(
+            "heals: treatment result not delivered: its session ended: "
+            "treatment %s step %d %s undo_ref %s",
+            quoted(result.treatment_id),
+            result.step_index,
+            pb.Outcome.Name(result.outcome),
+            result.undo_ref,
+        )
+        if result.outcome == pb.OUTCOME_APPLIED and self._undelivered is not None:
+            self._undelivered(result)
+
+    def _lost_soon(self, result: pb.TreatmentResult) -> None:
+        """_lost off the event loop: a rollback may take its deadline."""
+        if result.outcome != pb.OUTCOME_APPLIED:
+            self._lost(result)  # only logged: nothing to roll back
+            return
+        try:
+            threading.Thread(
+                target=self._lost, args=(result,), daemon=True, name="heals-undelivered"
+            ).start()
+        except Exception as err:  # noqa: BLE001 - at the thread limit: logged at least
+            log.warning(
+                "heals: treatment result not delivered: treatment %s undo_ref %s (%s)",
+                quoted(result.treatment_id),
+                result.undo_ref,
+                quoted(err),
+            )
 
     def _treat_one(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
         if self._treat is None:
@@ -398,26 +541,43 @@ class Link:
             return session in self._live
 
     async def _flush(self, out: asyncio.Queue[pb.ProbeMessage], max_batch: int) -> None:
-        while True:
+        """Sends at most the signals buffered when it starts, then returns:
+        signals that keep coming can't keep it, and the heartbeats after it,
+        going for good."""
+        with self._lock:
+            budget = len(self._buf)
+        first = True
+        while first or budget > 0:
+            first = False
             with self._lock:
-                batch = self._take(max_batch)
+                batch, taken = self._take(max_batch, budget)
                 dropped, self._dropped = self._dropped, 0
+            budget -= taken
             if not batch and not dropped:
                 return
             sb = pb.SignalBatch(signals=batch, dropped=dropped)
+            try:
+                pb.ProbeMessage(signals=sb).SerializeToString()
+            except Exception:  # noqa: BLE001 - a batch that can't be encoded is dropped, never sent
+                with self._lock:
+                    self._dropped += len(batch) + dropped
+                log.warning("heals: a batch of %d signals can't be encoded; dropped", len(batch))
+                continue
             self._keep(sb)
             await out.put(pb.ProbeMessage(signals=sb))
             with self._lock:
                 self._sent += len(batch)
 
-    def _take(self, max_batch: int) -> list[pb.Signal]:
+    def _take(self, max_batch: int, limit: int | None = None) -> tuple[list[pb.Signal], int]:
         """The next batch, under the lock: at most max_batch signals and
-        MAX_BATCH_BYTES encoded. A signal over MAX_SIGNAL_BYTES, or one that
-        can't be encoded, is dropped and counted."""
+        MAX_BATCH_BYTES encoded, from the first limit buffered (all by
+        default), and how many it took off the buffer. A signal over
+        MAX_SIGNAL_BYTES, or one that can't be encoded, is dropped and
+        counted."""
         batch: list[pb.Signal] = []
         size = taken = 0
         for signal in self._buf:
-            if len(batch) >= max_batch:
+            if len(batch) >= max_batch or (limit is not None and taken >= limit):
                 break
             n = _encoded_size(signal)
             if n > MAX_SIGNAL_BYTES:
@@ -430,7 +590,7 @@ class Link:
             size += n
             taken += 1
         del self._buf[:taken]
-        return batch
+        return batch, taken
 
     def _keep(self, sb: pb.SignalBatch) -> None:
         """Gives the batch an id and holds it until acknowledged. Past the bound
@@ -445,14 +605,30 @@ class Link:
             sb.batch_id = self._next_batch
             self._next_batch += 1
             self._pending[sb.batch_id] = sb
+            self._sends[sb.batch_id] = 1
             if len(self._pending) > self.max_pending:
-                oldest = min(self._pending)
-                gone = self._pending.pop(oldest)
-                self._resend.discard(oldest)
-                self._dropped += len(gone.signals) + gone.dropped
-                log.warning(
-                    "heals: no ack for batch %d; %d signals dropped", oldest, len(gone.signals)
-                )
+                self._give_up(min(self._pending), "no ack for batch")
+
+    def _give_up(self, batch_id: int, why: str) -> None:
+        """Drops a pending batch and counts its signals. Under the lock."""
+        gone = self._pending.pop(batch_id)
+        self._resend.discard(batch_id)
+        self._sends.pop(batch_id, None)
+        self._dropped += len(gone.signals) + gone.dropped
+        log.warning("heals: %s %d; %d signals dropped", why, batch_id, len(gone.signals))
+
+    def _again(self, ids: list[int]) -> list[pb.SignalBatch]:
+        """The pending batches of ids to send once more, each counted; one
+        already sent MAX_BATCH_SENDS times is given up instead. Under the
+        lock."""
+        batches = []
+        for i in ids:
+            if self._sends.get(i, 0) >= MAX_BATCH_SENDS:
+                self._give_up(i, f"no ack after {MAX_BATCH_SENDS} sends for batch")
+                continue
+            self._sends[i] = self._sends.get(i, 0) + 1
+            batches.append(self._pending[i])
+        return batches
 
     def _ack(self, ack: pb.BatchAck) -> None:
         with self._lock:
@@ -463,22 +639,30 @@ class Link:
                 return
             del self._pending[ack.batch_id]
             self._resend.discard(ack.batch_id)
+            self._sends.pop(ack.batch_id, None)
 
     async def _resend_pending(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         """After Welcome: every pending batch again, oldest first. A healer that
         no longer acknowledges gets them once, without ids."""
         with self._lock:
-            batches = [self._pending[i] for i in sorted(self._pending)]
-            if not self._acks:
-                batches = [pb.SignalBatch(signals=b.signals, dropped=b.dropped) for b in batches]
+            if self._acks:
+                batches = self._again(sorted(self._pending))
+            else:
+                batches = [
+                    pb.SignalBatch(
+                        signals=self._pending[i].signals, dropped=self._pending[i].dropped
+                    )
+                    for i in sorted(self._pending)
+                ]
                 self._pending.clear()
+                self._sends.clear()
             self._resend.clear()
         for b in batches:
             await out.put(pb.ProbeMessage(signals=b))
 
     async def _resend_retries(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         with self._lock:
-            batches = [self._pending[i] for i in sorted(self._resend) if i in self._pending]
+            batches = self._again([i for i in sorted(self._resend) if i in self._pending])
             self._resend.clear()
         for b in batches:
             await out.put(pb.ProbeMessage(signals=b))
@@ -511,14 +695,13 @@ async def _unless[T](stopped: asyncio.Event, work: Coroutine[Any, Any, T]) -> T 
     return None
 
 
-def _settle(done: asyncio.Future[pb.TreatmentResult], result: pb.TreatmentResult) -> None:
-    if not done.done():
-        done.set_result(result)
-
-
 def _encoded_size(signal: pb.Signal) -> int:
-    """The signal's encoded size; over MAX_SIGNAL_BYTES when it can't be encoded."""
+    """The signal's encoded size; over MAX_SIGNAL_BYTES when it can't be
+    encoded. It is checked as it is sent, inside a batch inside a message:
+    data that nests just within protobuf's depth limit on its own is past it
+    there."""
     try:
+        pb.ProbeMessage(signals=pb.SignalBatch(signals=[signal])).SerializeToString()
         return len(signal.SerializeToString())
     except Exception:  # noqa: BLE001 - an unencodable signal is dropped, never sent
         return MAX_SIGNAL_BYTES + 1
