@@ -5,7 +5,8 @@ once its deadline has passed. An async remedy is cancelled at its deadline. A
 sync remedy can't be: Python can't stop a running thread, so one that
 overruns is reported FAILED, with an undo_ref, and keeps its thread until it
 returns; if it still completes, its undo is kept under that ref (or rolled
-back here at once when that result was undelivered). At most
+back here at once when that result was undelivered, unless another step
+applied after it started). At most
 ``max_overrunning`` such threads are left behind; while that many are still
 running, further remedies fail without starting. Prefer async
 remedies for anything that might hang. A remedy's ``validate`` runs the same
@@ -96,6 +97,14 @@ class _Undo:
     seq: int = 0  # the order of the applies: the highest is the newest
 
 
+@dataclass
+class _Late:
+    """A sync remedy that overran and may still complete."""
+
+    start: int  # the apply seq when it started: those above ran after it
+    undelivered: bool = False  # its result never went out: undone as it lands
+
+
 class Executor:
     """The probe's side of treatments: admission, then the remedy with a deadline.
 
@@ -160,10 +169,11 @@ class Executor:
         # Oldest first (insertion order), bounded by count and age.
         self._undo: dict[str, _Undo] = {}
         self._seq = 0
-        # Undo refs of sync remedies that overran and may still complete:
-        # True once their (FAILED) result was undelivered, so the undo is
-        # rolled back here as it lands instead of kept.
-        self._late: dict[str, bool] = {}
+        # Sync remedies that overran and may still complete, by undo ref:
+        # once their (FAILED) result was undelivered, the undo is rolled back
+        # here as it lands instead of kept, unless another step applied
+        # after it started.
+        self._late: dict[str, _Late] = {}
         self._max_undo = max_undo if max_undo > 0 else MAX_UNDO
         self._undo_ttl = undo_ttl if undo_ttl > timedelta(0) else UNDO_TTL
         self._max_overrunning = max_overrunning if max_overrunning > 0 else 4
@@ -308,7 +318,7 @@ class Executor:
             for ref in overran:
                 if ref in self._late:
                     # Still running: rolled back here if it completes.
-                    self._late[ref] = True
+                    self._late[ref].undelivered = True
                     log.warning(
                         "heals: undelivered step overran; rolled back if it completes: %s", ref
                     )
@@ -411,6 +421,7 @@ class Executor:
             # kept under it (see _keep_late), so it can still be rolled back.
             ref = secrets.token_hex(16)
             name = step.remedy
+            start = self._seq  # applies kept after this ran after it
             try:
                 err, undo = self._deadline(
                     lambda left: self._call(remedy.apply, params, left),
@@ -425,7 +436,7 @@ class Executor:
                 self._keep(ref, name, undo)
                 result.outcome, result.undo_ref = pb.OUTCOME_APPLIED, ref
             elif err == _OVERRAN:
-                self._late[ref] = False
+                self._late[ref] = _Late(start)
                 result.outcome, result.undo_ref = pb.OUTCOME_FAILED, ref
                 result.detail = (
                     f"overran deadline; if it still completes, undo_ref {ref} rolls it back"
@@ -447,11 +458,25 @@ class Executor:
         """A remedy reported FAILED for overrunning has completed after all:
         its undo is kept under the ref that result carried, so the healer can
         roll it back; or, when that result was undelivered, it is rolled back
-        here at once."""
+        here at once.
+
+        Unless another step applied after it started: then the undo is kept
+        in the order the apply started, older than that step (so
+        undelivered_many sees a newer apply over it too), and never rolled
+        back here, which would overwrite that step's effect."""
         with self._lock:
-            undelivered = self._late.pop(ref, False)
+            late = self._late.pop(ref, None)
             self._keep(ref, remedy, undo)
-            if undelivered:
+            if late is not None and self._seq - 1 != late.start:
+                self._undo[ref].seq = late.start
+                log.warning(
+                    "heals: remedy %s completed after its deadline, after a newer step "
+                    "applied; its undo is kept as undo_ref %s, not rolled back here",
+                    quoted(remedy),
+                    ref,
+                )
+                return
+            if late is not None and late.undelivered:
                 self._roll_back_here(ref)
                 return
         log.warning(

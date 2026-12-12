@@ -1042,6 +1042,46 @@ def test_an_undelivered_overrun_is_rolled_back_as_it_lands(signer) -> None:
     assert failed.undo_ref not in ex._undo
 
 
+def overrun_then_newer(signer, caplog, undelivered_first: bool) -> tuple[list[int], Executor]:
+    """A overruns and its result is undelivered; B applies while A still
+    runs; then A lands (before or after the undelivered call)."""
+    release = threading.Event()
+    slow, bump = slow_bump(release)
+    other, fast = counter()
+    fast = heals.Remedy(name="fast", description="d", apply=fast.apply, rollback=fast.rollback)
+    ex = executor(signer, {"bump": bump, "fast": fast}, timeout=0.1)
+    a = ex.handle(signer.sign(), "s-1")
+    assert a.outcome == pb.OUTCOME_FAILED
+    if undelivered_first:
+        ex.undelivered_many([a])
+    assert ex.handle(signer.sign(remedy="fast"), "s-1").outcome == pb.OUTCOME_APPLIED
+    with caplog.at_level(logging.WARNING, "heals"):
+        release.set()
+        wait_until(lambda: a.undo_ref in ex._undo)
+        if not undelivered_first:
+            ex.undelivered_many([a])
+    assert other == [1]
+    return slow, ex
+
+
+def test_a_late_overrun_is_not_rolled_back_over_a_newer_apply(signer, caplog) -> None:
+    """The undelivered overrun A lands after B applied: undoing A would bring
+    back the state from before A over B, so it is kept, and logged."""
+    slow, ex = overrun_then_newer(signer, caplog, undelivered_first=True)
+    with ex._lock:
+        assert slow == [1]
+    assert "after a newer step applied" in caplog.text
+
+
+def test_an_overrun_that_lands_before_its_undelivered_call_is_not_newest(signer, caplog) -> None:
+    """A lands after B but before the session's leftovers are handed on: it
+    is ordered by when it started, so the newer-apply check still sees B."""
+    slow, ex = overrun_then_newer(signer, caplog, undelivered_first=False)
+    with ex._lock:
+        assert slow == [1]
+    assert "a newer step has applied since" in caplog.text
+
+
 # ---- Unverified payloads and a flooding healer ---------------------------------
 
 

@@ -197,7 +197,9 @@ Without `healer_keys` the probe reports signals but runs nothing.
   but the thread runs until the remedy returns. The failure carries an
   undo_ref: if the remedy still completes, its undo is kept under it, so the
   healer can roll it back (or, when that result never reached the healer, it
-  is rolled back here as it lands). While four such threads are
+  is rolled back here as it lands, unless another step applied after it
+  started: then it is kept and logged, since its undo would overwrite that
+  step's effect). While four such threads are
   still running, further remedies fail without starting.
 - **Pending batches live in memory**, so a restart of the service loses those
   not yet acknowledged.
