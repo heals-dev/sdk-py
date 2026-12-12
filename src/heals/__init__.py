@@ -33,6 +33,7 @@ and the remedy's own validation.
 
 from __future__ import annotations
 
+import math
 import secrets
 import ssl
 import threading
@@ -336,10 +337,14 @@ def _text(value: str, limit: int) -> str:
 
 def _clean(value: Any, depth: int) -> Any:
     """Every string in value (dict keys and values, at any depth) made valid
-    UTF-8 and bounded; anything else is left as it is. value is at nesting
+    UTF-8 and bounded, and a NaN or infinite float made its proto3 JSON
+    spelling ("NaN", "Infinity", "-Infinity"): neither JSON nor the healer
+    takes them as numbers. Anything else is left as it is. value is at nesting
     level depth; past MAX_DATA_DEPTH it is refused (ValueError)."""
     if isinstance(value, str):
         return _text(value, 1000)
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
     if isinstance(value, Mapping | list | tuple) and depth > MAX_DATA_DEPTH:
         msg = f"nested deeper than {MAX_DATA_DEPTH} levels"
         raise ValueError(msg)

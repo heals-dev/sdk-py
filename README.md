@@ -93,7 +93,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   is bounded, so one bad string can't stop the link. Signal data may nest 16
   levels deep (the data object is level 1); deeper data, numbers out of a
   double's range and anything not JSON-like raise `HealsError`, the only
-  error `signal()` and `report()` raise for bad data.
+  error `signal()` and `report()` raise for bad data. A NaN or infinite
+  float in the data is sent as the string "NaN", "Infinity" or "-Infinity"
+  (their proto3 JSON spelling), so one such value can't spoil a batch.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only if you add it to `allowed_algorithms`), this patient, not

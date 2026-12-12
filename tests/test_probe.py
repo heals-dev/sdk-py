@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from conftest import Signer, wait_until
 from cryptography.hazmat.primitives.asymmetric import mldsa
+from google.protobuf import json_format
 
 import heals
 from heals import _admission as adm
@@ -855,3 +856,16 @@ def test_peer_text_is_logged_quoted_and_bounded(serve, started, signer, caplog) 
         assert "\u2028" not in line
         assert "nope\\r\\nWARNING" in line
     assert len(refused) < 500
+
+
+def test_non_finite_numbers_in_signal_data_are_sent_as_strings() -> None:
+    p = heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1"))
+    data = {"nan": float("nan"), "deep": [float("inf"), {"x": float("-inf")}], "ok": 1.5}
+    s = p._wire(heals.Signal(kind="log", source="w", data=data))
+    got = s.data
+    assert got["nan"] == "NaN"
+    assert next(iter(got["deep"])) == "Infinity"
+    assert dict(list(got["deep"])[1])["x"] == "-Infinity"
+    assert got["ok"] == 1.5
+    # The whole batch encodes as JSON, as the healer stores it.
+    json_format.MessageToJson(s)
