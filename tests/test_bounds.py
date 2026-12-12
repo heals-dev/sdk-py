@@ -341,6 +341,44 @@ def test_signal_data_far_too_large_is_dropped_before_it_is_converted() -> None:
     assert s.ByteSize() <= _link.MAX_SIGNAL_BYTES
 
 
+def test_a_kind_far_too_large_is_dropped_before_it_is_copied() -> None:
+    """The kind, source and subject are charged to the signal's budget too
+    (the kind goes whole into the fingerprint): one far too large is
+    dropped before any text is copied."""
+    p = heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1"))
+    copied: list[int] = []
+
+    class Text(str):
+        __slots__ = ()
+
+        def encode(self, *a: Any, **kw: Any) -> bytes:
+            copied.append(len(self))
+            return super().encode(*a, **kw)
+
+    kind = Text("k" * (_link.MAX_SIGNAL_BYTES + 1))
+    assert p._wire(heals.Signal(kind=kind, source="w")) is None
+    assert not copied
+
+
+def test_a_long_string_is_cut_before_it_is_cleaned() -> None:
+    """Text is cut to its bound before it is made valid UTF-8: a long string
+    in the data costs no more than the part that is kept."""
+    seen: list[int] = []
+
+    class Text(str):
+        __slots__ = ()
+
+        def encode(self, *a: Any, **kw: Any) -> bytes:
+            seen.append(len(self))
+            return super().encode(*a, **kw)
+
+    p = heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1"))
+    s = p._wire(heals.Signal(kind="log", source="w", data={"s": Text("z" * 50_000)}))
+    assert s is not None
+    assert s.data["s"] == "z" * 1000
+    assert not seen  # the cut is a plain str: the long one was never encoded
+
+
 def test_a_full_batch_is_at_most_max_batch_bytes_as_sent() -> None:
     """Each signal's tag and length, the batch's own fields and the
     ProbeMessage around it count towards MAX_BATCH_BYTES too."""

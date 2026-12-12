@@ -267,8 +267,9 @@ class Probe:
             self._link.enqueue(wired)
 
     def _wire(self, s: Signal) -> pb.Signal | None:
-        """The signal as sent; None when its data surely encodes to more than
-        MAX_SIGNAL_BYTES: it would be dropped, so it isn't converted at all."""
+        """The signal as sent; None when it surely encodes to more than
+        MAX_SIGNAL_BYTES (its data, kind, source and subject counted): it
+        would be dropped, so it isn't converted at all."""
         if not s.kind or not s.source:
             msg = "heals: a signal needs a kind and a source"
             raise HealsError(msg)
@@ -276,8 +277,12 @@ class Probe:
             msg = f"heals: unknown severity {s.severity!r}"
             raise HealsError(msg)
         data = Struct()
+        budget = _Budget(MAX_SIGNAL_BYTES)
         try:
-            data.update(_clean(s.data, 1, _Budget(MAX_SIGNAL_BYTES)))
+            # The texts go in the signal too: a signal surely too large is
+            # dropped before any of it is copied.
+            budget.spend(len(s.kind) + min(len(s.source), 200) + min(len(s.subject), 200))
+            data.update(_clean(s.data, 1, budget))
         except _TooLargeError:
             return None
         except Exception as err:  # one documented error for bad data
