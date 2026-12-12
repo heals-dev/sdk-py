@@ -308,7 +308,10 @@ class Executor:
 
         One is not rolled back (it is logged) once a step from outside the
         batch has applied after it, such as one from the next session that
-        ran first: its undo would overwrite that step's effect. The healer
+        ran first, or one that started after it overran and may still
+        complete: its undo would overwrite that step's effect. Nor is one
+        older than a step of the batch that wasn't rolled back (forward
+        only, or its rollback failed): that step's effect stays. The healer
         marks an undelivered step unknown and freezes the patient."""
         refs = [r.undo_ref for r in results if r.outcome == pb.OUTCOME_APPLIED and r.undo_ref]
         overran = [r.undo_ref for r in results if r.outcome == pb.OUTCOME_FAILED and r.undo_ref]
@@ -326,14 +329,30 @@ class Executor:
                     refs.append(ref)  # it completed meanwhile
             refs.sort(key=lambda ref: self._undo[ref].seq if ref in self._undo else 0, reverse=True)
             ours = {self._undo[ref].seq for ref in refs if ref in self._undo}
+            stays = False  # a newer step of the batch was not rolled back
             for ref in refs:
-                if (kept := self._undo.get(ref)) is not None and self._newer_apply(kept.seq, ours):
+                kept = self._undo.get(ref)
+                if stays:
+                    log.warning(
+                        "heals: undo_ref %s not rolled back here: a newer one stays applied", ref
+                    )
+                elif kept is not None and self._newer_apply(kept.seq, ours):
                     log.warning(
                         "heals: undo_ref %s not rolled back here: a newer step has applied since",
                         ref,
                     )
-                    continue
-                self._roll_back_here(ref)
+                    stays = True
+                elif kept is not None and any(
+                    late.start >= kept.seq for late in self._late.values()
+                ):
+                    log.warning(
+                        "heals: undo_ref %s not rolled back here: a newer step that overran "
+                        "may still complete",
+                        ref,
+                    )
+                    stays = True
+                else:
+                    stays = not self._roll_back_here(ref)
 
     def _newer_apply(self, seq: int, ours: set[int]) -> bool:
         """Whether a step applied after the one with seq, other than those in
@@ -343,19 +362,20 @@ class Executor:
         is no longer kept counts too. Under the lock."""
         return self._seq - seq > sum(1 for s in ours if s > seq)
 
-    def _roll_back_here(self, ref: str) -> None:
-        """The local rollback of an undelivered step. Under the lock."""
+    def _roll_back_here(self, ref: str) -> bool:
+        """The local rollback of an undelivered step; whether it rolled the
+        step back. Under the lock."""
         kept = self._undo.get(ref)
         remedy = self._remedies.get(kept.remedy) if kept else None
         if kept is None or remedy is None or remedy.rollback is None:
             log.warning("heals: undo_ref %s can't be rolled back here", ref)
-            return
+            return False
         if remedy.reversibility == Reversibility.FORWARD_ONLY:
             log.warning("heals: undo_ref %s is forward only; not rolled back", ref)
-            return
+            return False
         if self._kill.is_set():
             log.warning("heals: undo_ref %s not rolled back: kill switch on", ref)
-            return
+            return False
         rollback, undo_value = remedy.rollback, kept.undo
         del self._undo[ref]
         try:
@@ -365,8 +385,9 @@ class Executor:
             err = str(failed)
         if err is None:
             log.warning("heals: undo_ref %s rolled back locally", ref)
-        else:
-            log.warning("heals: undo_ref %s: local rollback failed: %s", ref, quoted(err))
+            return True
+        log.warning("heals: undo_ref %s: local rollback failed: %s", ref, quoted(err))
+        return False
 
     def _validate(self, step: pb.TreatmentStep, params: Params) -> None:
         remedy = self._remedies[step.remedy]

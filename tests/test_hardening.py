@@ -1152,6 +1152,66 @@ def test_an_overrun_that_lands_before_its_undelivered_call_is_not_newest(signer,
     assert "a newer step has applied since" in caplog.text
 
 
+def test_an_undelivered_step_is_not_rolled_back_under_a_newer_overrun(signer) -> None:
+    """The audit's case (sdk-rs F-ae198a556c): X applies, then A starts,
+    reads the state X left, and overruns; both are handed on while A still
+    runs. Undoing X now would let A's late undo bring X's effect back: X is
+    left (its undo kept), and A is rolled back as it lands."""
+    state = ["original"]
+    release = threading.Event()
+
+    def apply(params: heals.Params) -> str:
+        before = state[0]
+        if params["to"] == "a":
+            release.wait(5)
+        state[0] = params["to"]
+        return before
+
+    def rollback(before: str) -> None:
+        state[0] = before
+
+    setter = heals.Remedy(name="set", description="d", apply=apply, rollback=rollback)
+    ex = executor(signer, {"set": setter}, timeout=0.1)
+    x = ex.handle(signer.sign(remedy="set", params={"to": "x"}), "s-1")
+    a = ex.handle(signer.sign(remedy="set", params={"to": "a"}), "s-1")
+    assert a.outcome == pb.OUTCOME_FAILED
+    ex.undelivered_many([x, a])
+    assert x.undo_ref in ex._undo, "rolled back while a newer apply still ran"
+    release.set()
+    wait_until(lambda: not ex._late)
+    with ex._lock:
+        assert state[0] == "x"
+
+
+def test_an_undelivered_step_is_not_rolled_back_under_one_that_stays(signer) -> None:
+    """The audit's case (sdk-rs X-acc39590c3): once a newer step of the
+    batch can't be rolled back (forward only here), an older one is not
+    rolled back under its effect."""
+    state = ["original"]
+
+    def apply(params: heals.Params) -> str:
+        before, state[0] = state[0], params["to"]
+        return before
+
+    def rollback(before: str) -> None:
+        state[0] = before
+
+    setter = heals.Remedy(name="set", description="d", apply=apply, rollback=rollback)
+    force = heals.Remedy(
+        name="force",
+        description="d",
+        apply=apply,
+        rollback=rollback,
+        reversibility=heals.Reversibility.FORWARD_ONLY,
+    )
+    ex = executor(signer, {"set": setter, "force": force})
+    x = ex.handle(signer.sign(remedy="set", params={"to": "x"}), "s-1")
+    b = ex.handle(signer.sign(remedy="force", params={"to": "b"}), "s-1")
+    ex.undelivered_many([x, b])
+    assert state[0] == "b"
+    assert x.undo_ref in ex._undo
+
+
 # ---- Unverified payloads and a flooding healer ---------------------------------
 
 

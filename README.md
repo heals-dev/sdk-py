@@ -175,7 +175,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   itself. Several left behind by one session are rolled back newest first,
   so an older step's effect can't come back, and none is rolled back once
   a step from outside them (say, from the next session) has applied after
-  it: its undo would overwrite that step's effect. A result whose send failed may have reached the healer: it is
+  it, or one started after it overran and may still complete: its undo
+  would overwrite that step's effect. Nor is one older than a step left
+  behind with it that couldn't be rolled back (forward only, or its
+  rollback failed). A result whose send failed may have reached the healer: it is
   logged, not rolled back. So is a result that was sent but not yet
   confirmed when its session ended: a send is complete once the transport
   has it, not the healer, and the healer's answer to the next heartbeat is
