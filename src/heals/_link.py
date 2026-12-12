@@ -133,20 +133,28 @@ class _RefusedError(Exception):
 
 class _Outbound(asyncio.Queue[pb.ProbeMessage]):
     """The bounded queue to the healer: treatment results go out before
-    everything else."""
+    everything else. Signal batches wait in it encoded, and are decoded as
+    they are taken: decoded, compact data can take many times its encoded
+    size, so a full queue holds bytes, not a backlog of decoded batches."""
 
     def _init(self, maxsize: int) -> None:
-        self._queue: collections.deque[pb.ProbeMessage] = collections.deque()
+        self._queue: collections.deque[pb.ProbeMessage | bytes] = collections.deque()
         self._first: collections.deque[pb.ProbeMessage] = collections.deque()
 
     def _put(self, item: pb.ProbeMessage) -> None:
-        if item.WhichOneof("body") == "treatment_result":
+        kind = item.WhichOneof("body")
+        if kind == "treatment_result":
             self._first.append(item)
+        elif kind == "signals":
+            self._queue.append(item.SerializeToString())
         else:
             self._queue.append(item)
 
     def _get(self) -> pb.ProbeMessage:
-        return self._first.popleft() if self._first else self._queue.popleft()
+        if self._first:
+            return self._first.popleft()
+        item = self._queue.popleft()
+        return pb.ProbeMessage.FromString(item) if isinstance(item, bytes) else item
 
     def qsize(self) -> int:
         return len(self._first) + len(self._queue)
@@ -735,18 +743,28 @@ class Link:
         for why, batch_id, n in gone:
             log.warning("heals: %s %d; %d signals dropped", why, batch_id, n)
 
-    def _again(self, ids: list[int]) -> list[pb.SignalBatch]:
+    def _again(self, ids: list[int]) -> list[int]:
         """The pending batches of ids to send once more, each counted; one
         already sent MAX_BATCH_SENDS times is given up instead. Under the
         lock."""
-        batches = []
+        again = []
         for i in ids:
             if self._sends.get(i, 0) >= MAX_BATCH_SENDS:
                 self._give_up(i, f"no ack after {MAX_BATCH_SENDS} sends for batch")
                 continue
             self._sends[i] = self._sends.get(i, 0) + 1
-            batches.append(self._pending[i].batch())
-        return batches
+            again.append(i)
+        return again
+
+    async def _send_pending(self, out: asyncio.Queue[pb.ProbeMessage], ids: list[int]) -> None:
+        """Sends the pending batches of ids, in order, each decoded just before
+        it is queued, so the backlog is never decoded at once. One acknowledged
+        or given up meanwhile is skipped."""
+        for i in ids:
+            with self._lock:
+                kept = self._pending.get(i)
+            if kept is not None:
+                await out.put(pb.ProbeMessage(signals=kept.batch()))
 
     def _ack(self, ack: pb.BatchAck) -> None:
         with self._lock:
@@ -767,30 +785,30 @@ class Link:
         stream on a batch it can't take does so on the oldest it hasn't
         acknowledged, and the batches queued behind it were never read, so
         they must not be given up with it."""
+        unacked: list[_Kept] = []
         with self._lock:
             if self._acks:
                 ids = sorted(self._pending)
-                batches = self._again(ids[:1]) + [self._pending[i].batch() for i in ids[1:]]
+                ids = self._again(ids[:1]) + ids[1:]
             else:
-                batches = []
-                for i in sorted(self._pending):
-                    b = self._pending[i].batch()
-                    b.ClearField("batch_id")
-                    batches.append(b)
+                ids = []
+                unacked = [self._pending[i] for i in sorted(self._pending)]
                 self._pending.clear()
                 self._sends.clear()
             self._resend.clear()
         self._warn_given_up()
-        for b in batches:
+        await self._send_pending(out, ids)
+        for kept in unacked:
+            b = kept.batch()
+            b.ClearField("batch_id")
             await out.put(pb.ProbeMessage(signals=b))
 
     async def _resend_retries(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         with self._lock:
-            batches = self._again([i for i in sorted(self._resend) if i in self._pending])
+            ids = self._again([i for i in sorted(self._resend) if i in self._pending])
             self._resend.clear()
         self._warn_given_up()
-        for b in batches:
-            await out.put(pb.ProbeMessage(signals=b))
+        await self._send_pending(out, ids)
 
     def _set_status(self, status: str, session: str) -> None:
         with self._lock:

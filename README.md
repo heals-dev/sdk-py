@@ -87,7 +87,8 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   bounded queue to one sender, so a slow healer holds signals in the bounded
   buffer (`max_buffer`) rather than growing memory. Buffered signals and
   pending batches are kept encoded, so they hold at most `max_buffer` times
-  64 KiB and `max_pending` times 1 MiB, however compact the data. The healer answers
+  64 KiB and `max_pending` times 1 MiB, however compact the data; batches
+  wait to go out encoded too, and are decoded one at a time as they are sent. The healer answers
   every heartbeat, so a healer silent for three heartbeat intervals is taken
   as gone: the session ends and the link reconnects, instead of reporting
   ready while nothing arrives. Treatment results go out

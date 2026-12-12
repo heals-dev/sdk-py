@@ -627,6 +627,46 @@ def test_buffered_and_pending_signals_are_kept_encoded() -> None:
     assert out.get_nowait().signals == sent
 
 
+def test_a_resend_decodes_one_batch_at_a_time() -> None:
+    """While the queue to the healer is full, the batches behind the one
+    waiting are still held encoded: one acknowledged meanwhile is not sent."""
+    link = link_for()
+    link._acks = True
+    sent: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    for i in range(3):
+        link.enqueue(pb.Signal(id=f"s{i}"))
+        asyncio.run(link._flush(sent, 500))
+    assert link.stats().pending == 3
+
+    async def run() -> list[int]:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue(1)
+        out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))  # full: stalled
+        resend = asyncio.create_task(link._resend_pending(out))
+        while not out._putters:  # type: ignore[attr-defined]
+            await asyncio.sleep(0)  # until it waits to queue batch 1
+        for batch_id in (2, 3):
+            link._ack(pb.BatchAck(batch_id=batch_id))
+        ids = []
+        while not resend.done() or not out.empty():
+            msg = await out.get()
+            if msg.WhichOneof("body") == "signals":
+                ids.append(msg.signals.batch_id)
+        await resend
+        return ids
+
+    assert asyncio.run(run()) == [1]
+
+
+def test_the_queue_to_the_healer_holds_signal_batches_encoded() -> None:
+    out = _link._Outbound(8)
+    batch = pb.ProbeMessage(signals=pb.SignalBatch(signals=[pb.Signal(id="a")], batch_id=7))
+    out.put_nowait(batch)
+    out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))
+    assert isinstance(out._queue[0], bytes)
+    assert out.get_nowait() == batch
+    assert out.get_nowait().WhichOneof("body") == "heartbeat"
+
+
 def test_undelivered_steps_are_rolled_back_newest_first(signer) -> None:
     """Two applies of the same state, both undelivered: each undo restores
     what its apply found, so only newest-first ends in the original state,
