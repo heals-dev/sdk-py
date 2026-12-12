@@ -34,8 +34,9 @@ this connection, and the link drops it and reconnects. So a session id, and
 every step signed for it, belongs to one connection, whoever answers as the
 healer. Connecting (TCP and TLS) and the Welcome each have a deadline, a
 message from the healer may be at most MAX_RECV_BYTES, the healer may send at
-most MAX_HEALER_MESSAGES_PER_MINUTE (past it the session ends and the link
-reconnects after the longest backoff), and a batch carries at
+most MAX_HEALER_MESSAGES_PER_MINUTE and MAX_HEALER_FRAMES_PER_MINUTE HTTP/2
+frames (counted on the link, across reconnects; past either the session
+ends and the link reconnects after the longest backoff), and a batch carries at
 most MAX_BATCH_BYTES (a signal over MAX_SIGNAL_BYTES, or one that can't be
 encoded, is dropped and counted, as it is buffered). A message to the healer
 that can't be sent within SEND_TIMEOUT (a healer that stops reading, or
@@ -116,12 +117,18 @@ MAX_BATCH_SENDS = 5
 #: healer is never silent that long.
 IDLE_HEARTBEATS = 3
 #: The most messages the healer may send in a minute (counted in fixed
-#: windows on the monotonic clock). A healer sends about one message per
-#: heartbeat and per batch, and its treatment requests are rate limited; past
-#: this the session ends and the reconnect waits the longest backoff, so a
-#: peer that floods the link without the signing key can't keep the service
-#: busy decoding.
+#: windows on the monotonic clock, on the link: a new session doesn't start
+#: a new count). A healer sends about one message per heartbeat and per
+#: batch, and its treatment requests are rate limited; past this the session
+#: ends and the reconnect waits the longest backoff, so a peer that floods
+#: the link without the signing key can't keep the service busy decoding.
 MAX_HEALER_MESSAGES_PER_MINUTE = 1000
+#: The most HTTP/2 frames (h2 events: DATA, PING, SETTINGS, ...) the healer
+#: may send in a minute, counted the same way. A message of up to 64 KiB is
+#: a few frames; one cut into tiny DATA frames, or a stream of PINGs, is
+#: many, each parsed here in Python: past this the connection is dropped as
+#: a flood.
+MAX_HEALER_FRAMES_PER_MINUTE = 20_000
 #: Results sent but not yet confirmed (see _Unconfirmed) kept per session.
 MAX_UNCONFIRMED = 64
 
@@ -146,7 +153,8 @@ class _RefusedError(Exception):
 
 
 class _FloodedError(Exception):
-    """The healer sent more than MAX_HEALER_MESSAGES_PER_MINUTE."""
+    """The healer sent more than MAX_HEALER_MESSAGES_PER_MINUTE messages, or
+    MAX_HEALER_FRAMES_PER_MINUTE frames."""
 
 
 class _Outbound(asyncio.Queue[pb.ProbeMessage]):
@@ -320,6 +328,13 @@ class Link:
         # Sessions whose stream is being served: a treatment is told whether
         # its session still is, so one queued past its end is never run.
         self._live: set[str] = set()
+        # What the healer sent this minute (see _counted): kept on the link,
+        # so ending a session and reconnecting doesn't reset it. Only the
+        # link's event loop touches it.
+        self._window = clock()
+        self._heard = 0
+        self._frames = 0
+        self._frames_flooded = False
 
     def enqueue(self, signal: pb.Signal) -> None:
         """Buffers a signal, dropping the oldest when the buffer is full. A
@@ -414,6 +429,8 @@ class Link:
                 async with asyncio.timeout(CONNECT_TIMEOUT):
                     await call.send_message(pb.ProbeMessage(hello=hello))
                 bound_receive(call, MAX_RECV_BYTES)
+                self._frames_flooded = False
+                bound_frames(call, self._frames_allowed)
                 async with asyncio.timeout(WELCOME_TIMEOUT):
                     welcome = await self._await_welcome(call)
                 if welcome is None:
@@ -439,6 +456,13 @@ class Link:
             )
             return "flooded"
         except Exception as err:  # noqa: BLE001 - any failure of the link means: reconnect
+            if self._frames_flooded:
+                log.warning(
+                    "heals: the healer sent more than %d HTTP/2 frames in a minute; "
+                    "reconnecting later",
+                    MAX_HEALER_FRAMES_PER_MINUTE,
+                )
+                return "flooded"
             log.debug("heals: healer link: %s: %s", type(err).__name__, quoted(err))
         finally:
             channel.close()
@@ -561,8 +585,7 @@ class Link:
         """Reads until the stream ends; a healer silent for idle seconds (no
         message of any kind) ends the session, so a dead peer is noticed, and
         so does one that sends more than MAX_HEALER_MESSAGES_PER_MINUTE
-        (_FloodedError)."""
-        window, heard = self._clock(), 0
+        (_FloodedError), counted on the link across sessions (_counted)."""
         while True:
             try:
                 async with asyncio.timeout(idle):
@@ -572,10 +595,7 @@ class Link:
                 raise ConnectionError(why) from None
             if msg is None:
                 return
-            if (now := self._clock()) - window >= 60:
-                window, heard = now, 0
-            heard += 1
-            if heard > MAX_HEALER_MESSAGES_PER_MINUTE:
+            if not self._counted(messages=1):
                 raise _FloodedError
             kind = msg.WhichOneof("body")
             if kind == "heartbeat" and unconfirmed is not None:
@@ -624,6 +644,28 @@ class Link:
                 await out.put(pb.ProbeMessage(heartbeat=pb.Heartbeat(at=_now())))
                 await self._resend_retries(out)
                 next_beat = now + beat_every
+
+    def _counted(self, *, messages: int = 0, frames: int = 0) -> bool:
+        """Counts what the healer sent in this minute's window (fixed windows
+        on the monotonic clock, kept on the link, so a healer can't reset its
+        budget by ending the session): False once either budget is spent."""
+        now = self._clock()
+        if now - self._window >= 60:
+            self._window, self._heard, self._frames = now, 0, 0
+        self._heard += messages
+        self._frames += frames
+        return (
+            self._heard <= MAX_HEALER_MESSAGES_PER_MINUTE
+            and self._frames <= MAX_HEALER_FRAMES_PER_MINUTE
+        )
+
+    def _frames_allowed(self, frames: int) -> bool:
+        """bound_frames' check: False (and the session marked flooded) once
+        the healer has sent too many frames this minute."""
+        if self._counted(frames=frames):
+            return True
+        self._frames_flooded = True
+        return False
 
     def _admit_in_flight(self) -> bool:
         with self._lock:
@@ -1036,6 +1078,27 @@ def bound_receive(call: _Call, limit: int) -> None:
         return await read(size)
 
     stream.recv_data = recv_data  # type: ignore[method-assign]
+
+
+def bound_frames(call: _Call, allowed: Callable[[int], bool]) -> None:
+    """Counts the HTTP/2 frames the healer sends on this connection: each
+    read from the socket is parsed into events (one per frame) and allowed
+    is told how many; once it says no, the connection is dropped before they
+    are processed. Messages are counted only once whole, so without this one
+    message cut into thousands of one-byte DATA frames, or a stream of PINGs,
+    would cost the service a frame parse each and count for nothing."""
+    # grpclib has no public hook for this either.
+    connection = call._stream.connection
+    feed = connection.feed
+
+    def counted_feed(data: bytes) -> list[Any]:
+        events = feed(data)
+        if not allowed(len(events)):
+            connection._transport.abort()
+            return []
+        return events
+
+    connection.feed = counted_feed  # type: ignore[method-assign]
 
 
 def _acknowledges(version: str) -> bool:

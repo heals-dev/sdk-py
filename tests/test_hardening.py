@@ -745,6 +745,7 @@ def test_a_session_up_less_than_max_backoff_is_brief(monkeypatch) -> None:
     session = (b"\x01" * 16).hex() + ".x"
     monkeypatch.setattr(_link, "ProbeLinkStub", Stub)
     monkeypatch.setattr(_link, "bound_receive", lambda *_: None)
+    monkeypatch.setattr(_link, "bound_frames", lambda *_: None)
     monkeypatch.setattr(_link.os, "urandom", lambda n: b"\x01" * n)
     monkeypatch.setattr(link, "_channel", lambda: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(link, "_await_welcome", welcome)
@@ -1102,6 +1103,76 @@ def test_a_healer_flooding_the_link_ends_the_session() -> None:
     run(60 / limit, 3 * limit)  # within the rate: fine
     with pytest.raises(_link._FloodedError):
         run(0, limit + 1)
+
+
+def test_the_healer_message_budget_carries_over_into_the_next_session() -> None:
+    """Ending the stream and reconnecting doesn't start a new count: two
+    sessions in one minute share MAX_HEALER_MESSAGES_PER_MINUTE."""
+    clock = [0.0]
+    limit = _link.MAX_HEALER_MESSAGES_PER_MINUTE
+    link = link_for(clock=lambda: clock[0])
+    beat = pb.HealerMessage(heartbeat=pb.Heartbeat())
+
+    def session(n: int) -> None:
+        class Call:
+            sent = 0
+
+            async def recv_message(self) -> pb.HealerMessage | None:
+                self.sent += 1
+                return beat if self.sent <= n else None
+
+        asyncio.run(link._read(Call(), asyncio.Queue(), set(), "s-1"))  # type: ignore[arg-type]
+
+    session(limit // 2 + 1)  # ends normally
+    with pytest.raises(_link._FloodedError):
+        session(limit // 2 + 1)
+    clock[0] += 60  # a new minute: a new budget
+    session(limit)
+
+
+def test_a_flood_of_tiny_http2_frames_drops_the_connection() -> None:
+    """Frames are counted as they are parsed, before any message is whole:
+    past MAX_HEALER_FRAMES_PER_MINUTE the connection is dropped unprocessed
+    and the session counts as flooded."""
+    clock = [0.0]
+    link = link_for(clock=lambda: clock[0])
+    aborted: list[bool] = []
+
+    class Transport:
+        def abort(self) -> None:
+            aborted.append(True)
+
+    class Connection:
+        _transport = Transport()
+
+        def feed(self, data: bytes) -> list[object]:
+            return [object()] * len(data)  # one event (frame) per byte
+
+    call = types.SimpleNamespace(_stream=types.SimpleNamespace(connection=Connection()))
+    _link.bound_frames(call, link._frames_allowed)  # type: ignore[arg-type]
+    limit = _link.MAX_HEALER_FRAMES_PER_MINUTE
+    assert len(call._stream.connection.feed(b"x" * limit)) == limit
+    assert not aborted
+    assert call._stream.connection.feed(b"x") == []
+    assert aborted
+    assert link._frames_flooded
+    # The frames count with the messages, across sessions, by the minute.
+    assert not link._counted(messages=1)
+    clock[0] += 60
+    assert link._counted(messages=1, frames=10)
+
+
+def test_a_real_session_over_the_frame_budget_ends_flooded(serve, monkeypatch) -> None:
+    """bound_frames is wired into the session on grpclib's real connection."""
+    monkeypatch.setattr(_link, "MAX_HEALER_FRAMES_PER_MINUTE", 3)
+    server = serve("ack")
+    link = Link(addr=server.addr, patient="p", probe_kind="sdk-py", probe_version="0")
+
+    async def run() -> str:
+        async with asyncio.timeout(10):
+            return await link._run_session()
+
+    assert asyncio.run(run()) == "flooded"
 
 
 def test_after_a_flood_the_link_waits_the_longest_backoff() -> None:
