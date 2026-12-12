@@ -40,7 +40,9 @@ class FakeHealer(ProbeLinkBase):
         "old" welcomes like a 1.1 healer (no acks), "retry" asks once for a retry,
         "foreign" welcomes with a session id for another connection, "mute" never
         answers Hello, "huge" sends a message over the probe's receive limit,
-    "large" one of 100 KiB, under the old 4 MiB limit but over the 64 KiB one."""
+    "large" one of 100 KiB, under the old 4 MiB limit but over the 64 KiB one,
+    "deaf" welcomes and then never sends anything (not even heartbeats).
+    Every other mode answers each heartbeat, as the healer does."""
 
     def __init__(self, mode: str = "ack") -> None:
         self.mode = mode
@@ -102,6 +104,8 @@ class FakeHealer(ProbeLinkBase):
             out.put_nowait(pb.HealerMessage(batch_ack=ack))
         elif kind == "treatment_result":
             self.results.put(msg.treatment_result)
+        elif kind == "heartbeat" and self.mode != "deaf":
+            out.put_nowait(pb.HealerMessage(heartbeat=pb.Heartbeat(at=msg.heartbeat.at)))
 
     def send(self, msg: pb.HealerMessage) -> None:
         wait_until(lambda: self._out is not None)

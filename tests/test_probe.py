@@ -872,3 +872,26 @@ def test_non_finite_numbers_in_signal_data_are_sent_as_strings() -> None:
     assert got["ok"] == 1.5
     # The whole batch encodes as JSON, as the healer stores it.
     json_format.MessageToJson(s)
+
+
+def test_a_silent_healer_ends_the_session(serve, started) -> None:
+    """A healer that welcomes and then sends nothing, not even an answer to a
+    heartbeat, is taken as gone after IDLE_HEARTBEATS intervals: the link
+    reconnects instead of reporting ready for good."""
+    s = serve("deaf")
+    p, _ = probe_for(s.addr)
+    started(p)
+    s.healer.next("hello")
+    wait_until(lambda: p.status().state == "ready")
+    # Welcome says 1 s heartbeats: 3 s of silence ends the session.
+    s.healer.next("hello", timeout=6)
+
+
+def test_a_healer_that_answers_heartbeats_keeps_the_session(serve, started) -> None:
+    s = serve("silent")
+    p, _ = probe_for(s.addr)
+    started(p)
+    s.healer.next("hello")
+    session = wait_until(lambda: p.status().session)
+    time.sleep(4.5)
+    assert p.status().session == session

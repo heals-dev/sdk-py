@@ -85,7 +85,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   oldest pending batch, so the batches behind one the healer can't take are
   not given up with it. Everything for the healer goes through one
   bounded queue to one sender, so a slow healer holds signals in the bounded
-  buffer (`max_buffer`) rather than growing memory. Treatment results go out
+  buffer (`max_buffer`) rather than growing memory. The healer answers
+  every heartbeat, so a healer silent for three heartbeat intervals is taken
+  as gone: the session ends and the link reconnects, instead of reporting
+  ready while nothing arrives. Treatment results go out
   before signals, and one flush sends at most the signals buffered when it
   started, so a flood of signals can't hold back results and heartbeats. A
   batch carries at most 1 MiB; a signal over 64 KiB encoded, or one that

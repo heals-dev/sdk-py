@@ -33,7 +33,10 @@ most MAX_BATCH_BYTES (a signal over MAX_SIGNAL_BYTES, or one that can't be
 encoded, is dropped and counted, as it is buffered). A message to the healer
 that can't be sent within SEND_TIMEOUT (a healer that stops reading, or
 withholds HTTP/2 flow-control window) ends the session: the link reconnects
-after a backoff. Text from the healer is logged quoted and cut short.
+after a backoff. So does a healer silent for IDLE_HEARTBEATS heartbeat
+intervals: it answers every heartbeat, so one that sends nothing at all is
+gone, and the link says so instead of reporting ready. Text from the healer
+is logged quoted and cut short.
 
 Treatment requests run in a thread each, at most ``max_in_flight`` at a
 time; a request beyond that is answered REJECTED rate_limited at once. A
@@ -98,6 +101,10 @@ MAX_SIGNAL_BYTES = 64 << 10
 MAX_BATCH_BYTES = 1 << 20
 #: How many times a batch is sent without an ack before it is given up.
 MAX_BATCH_SENDS = 5
+#: Heartbeat intervals without any message from the healer after which the
+#: session is taken as lost. The healer answers every heartbeat, so a live
+#: healer is never silent that long.
+IDLE_HEARTBEATS = 3
 
 _Call = Stream[pb.ProbeMessage, pb.HealerMessage]
 
@@ -330,7 +337,15 @@ class Link:
             self._live.add(welcome.session_id)
         tasks = [
             asyncio.create_task(self._send(call, out)),
-            asyncio.create_task(self._read(call, out, treatments, welcome.session_id)),
+            asyncio.create_task(
+                self._read(
+                    call,
+                    out,
+                    treatments,
+                    welcome.session_id,
+                    IDLE_HEARTBEATS * float(max(welcome.heartbeat_seconds, 1)),
+                )
+            ),
             asyncio.create_task(self._tick(welcome, out)),
         ]
         try:
@@ -375,8 +390,19 @@ class Link:
         out: asyncio.Queue[pb.ProbeMessage],
         treatments: set[asyncio.Task[Any]],
         session: str,
+        idle: float | None = None,
     ) -> None:
-        while (msg := await call.recv_message()) is not None:
+        """Reads until the stream ends; a healer silent for idle seconds (no
+        message of any kind) ends the session, so a dead peer is noticed."""
+        while True:
+            try:
+                async with asyncio.timeout(idle):
+                    msg = await call.recv_message()
+            except TimeoutError:
+                why = f"nothing from the healer in {idle:.0f}s"
+                raise ConnectionError(why) from None
+            if msg is None:
+                return
             kind = msg.WhichOneof("body")
             if kind == "batch_ack":
                 self._ack(msg.batch_ack)
