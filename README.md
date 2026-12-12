@@ -115,9 +115,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   kill switch off (`probe.set_kill_switch`, which never waits for a running
   step, and is read again right before the remedy runs), within the rate limit (6 a minute), and the remedy's own `validate`,
   which runs within the same deadline as the remedy. Refusals are logged
-  sampled (the first, then every 100th, with the count). After 10 bad
-  signatures in a minute, further steps are refused `rate_limited` without
-  checking their signature until the minute has passed.
+  sampled (the first, then every 100th, with the count). After 10 steps in
+  a minute refused for a bad signature, or with a valid one but for another
+  patient, expired or replayed, further steps are refused `rate_limited`
+  without checking their signature until the minute has passed.
 - **Treatments in flight are bounded** (`max_treatments_in_flight`, 4 by
   default); a request beyond that is answered REJECTED `rate_limited` at once.
   A treatment keeps its slot until its result is queued for the healer, so

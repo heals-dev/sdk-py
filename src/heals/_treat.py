@@ -23,9 +23,11 @@ running past their deadline, or its deadline passed before it got going)
 keeps its undo.
 
 Refusals are logged sampled: the first, then every 100th, with the count.
-After ``MAX_BAD_SIGNATURES`` bad signatures in a minute, further steps are
-refused ``rate_limited`` without checking their signature, until the minute
-has passed.
+After ``MAX_BAD_SIGNATURES`` steps in a minute refused for a bad signature,
+or with a valid one but for another patient, expired or replayed, further
+steps are refused ``rate_limited`` without checking their signature, until
+the minute has passed: a peer without the signing key can't keep the probe
+verifying, not even by replaying one step it captured.
 
 A step applied whose result never reached the healer (its session ended
 first; see ``undelivered``) is rolled back here, when its remedy can be
@@ -65,6 +67,12 @@ MAX_UNDO = 1000
 UNDO_TTL = timedelta(hours=24)
 #: Bad signatures in a minute past which steps are refused unchecked.
 MAX_BAD_SIGNATURES = 10
+#: Refusals that cost a signature check and run nothing: a bad signature, and
+#: a valid one on a step for another patient, expired or replayed (one old
+#: signed step sent again and again). They count towards MAX_BAD_SIGNATURES.
+_COSTLY = frozenset(
+    {adm.Reason.BAD_SIGNATURE, adm.Reason.PATIENT_MISMATCH, adm.Reason.EXPIRED, adm.Reason.REPLAY}
+)
 
 
 class _StartError(Exception):
@@ -193,7 +201,7 @@ class Executor:
                 self._nonces[step.nonce] = step.expires_at.ToDatetime(tzinfo=UTC) + adm.SKEW
             if reason is not None or step is None:
                 reason = reason or adm.Reason.BAD_SIGNATURE
-                if reason == adm.Reason.BAD_SIGNATURE:
+                if reason in _COSTLY:
                     self._bad.append(now)
                 return self._refuse(envelope, step, reason)
             self._recent.append(now)

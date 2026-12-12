@@ -647,3 +647,23 @@ def test_undelivered_steps_are_rolled_back_newest_first(signer) -> None:
     assert state[0] == "b"
     ex.undelivered_many([a, b])  # handed on oldest first
     assert state[0] == "original"
+
+
+def test_a_replayed_signed_step_counts_towards_the_verify_limit(signer, monkeypatch) -> None:
+    """One validly signed step sent again and again is refused as a replay
+    after a full signature check each time; those refusals close the gate
+    like bad signatures, so the probe stops verifying."""
+    _, bump = counter()
+    ex = executor(signer, {"bump": bump})
+    env = signer.sign()
+    assert ex.handle(env, "s-1").outcome == pb.OUTCOME_APPLIED
+    for _ in range(heals_treat.MAX_BAD_SIGNATURES):
+        assert ex.handle(env, "s-1").reject_reason == pb.REJECT_REASON_REPLAY
+    checked: list[int] = []
+    verify = adm.verify
+    monkeypatch.setattr(adm, "verify", lambda *a: checked.append(1) or verify(*a))
+    assert ex.handle(env, "s-1").reject_reason == pb.REJECT_REASON_RATE_LIMITED
+    assert ex.handle(signer.sign(patient="other"), "s-1").reject_reason == (
+        pb.REJECT_REASON_RATE_LIMITED
+    )
+    assert not checked
