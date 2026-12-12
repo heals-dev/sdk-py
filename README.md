@@ -81,7 +81,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   acknowledges them (protocol 1.2 and later; this SDK speaks 1.3), then sent again after a reconnect. At most
   64 batches wait; past that the oldest is given up and reported as dropped,
   and so is a batch sent 5 times without an ack, so one the healer can't take
-  never blocks the link for good. Everything for the healer goes through one
+  never blocks the link for good. A reconnect counts a send only for the
+  oldest pending batch, so the batches behind one the healer can't take are
+  not given up with it. Everything for the healer goes through one
   bounded queue to one sender, so a slow healer holds signals in the bounded
   buffer (`max_buffer`) rather than growing memory. Treatment results go out
   before signals, and one flush sends at most the signals buffered when it

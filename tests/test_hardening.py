@@ -555,3 +555,20 @@ def test_a_rollback_refused_for_overrunning_remedies_keeps_its_undo(signer) -> N
     again = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
     assert ex.handle(again, "s-1").outcome == pb.OUTCOME_ROLLED_BACK
     assert state[0] == 0
+
+
+def test_a_reconnect_counts_a_send_only_for_the_oldest_pending_batch() -> None:
+    """The healer ends the stream on one batch it can't take: the batches
+    behind it, never read, are not given up with it."""
+    link = link_for()
+    link._acks = True
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    for i in range(3):
+        link.enqueue(pb.Signal(id=f"s{i}"))
+        asyncio.run(link._flush(out, 500))
+    assert link.stats().pending == 3
+    for _ in range(SENDS):  # the 5th reconnect gives the oldest up
+        asyncio.run(link._resend_pending(out))
+    assert link.stats().pending == 2
+    assert link.stats().dropped == 1
+    assert sorted(link._sends.values()) == [1, 1]

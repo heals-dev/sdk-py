@@ -13,7 +13,9 @@ first; an ack with retry sends the batch again at the next heartbeat. The
 healer ignores signals it already has. Pending batches are bounded: past the
 bound the oldest is given up and reported as dropped, and so is a batch sent
 MAX_BATCH_SENDS times without an ack (one the healer can't take must not
-block the link for good). They live in memory.
+block the link for good). A reconnect counts a send only for the oldest
+pending batch, the one the healer stopped on; the batches behind it are sent
+again uncounted. They live in memory.
 
 Everything for the healer goes through one bounded queue to one sender, so
 a slow healer pushes back on the batching (signals then wait, bounded, in
@@ -643,10 +645,16 @@ class Link:
 
     async def _resend_pending(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         """After Welcome: every pending batch again, oldest first. A healer that
-        no longer acknowledges gets them once, without ids."""
+        no longer acknowledges gets them once, without ids.
+
+        Only the oldest is counted as one more send: a healer that ends the
+        stream on a batch it can't take does so on the oldest it hasn't
+        acknowledged, and the batches queued behind it were never read, so
+        they must not be given up with it."""
         with self._lock:
             if self._acks:
-                batches = self._again(sorted(self._pending))
+                ids = sorted(self._pending)
+                batches = self._again(ids[:1]) + [self._pending[i] for i in ids[1:]]
             else:
                 batches = [
                     pb.SignalBatch(
