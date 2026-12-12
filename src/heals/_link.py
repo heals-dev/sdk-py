@@ -17,8 +17,9 @@ MAX_BATCH_SENDS times without an ack (one the healer can't take must not
 block the link for good). Every send counts. They live in memory.
 
 The backoff between connections starts over only after a session that
-stayed up STABLE_SESSION seconds: a healer that ends every session soon
-after Welcome gets reconnects backing off to max_backoff, not one every
+stayed up max_backoff seconds after its Welcome (the same rule in every heals
+SDK): a healer that ends every session sooner gets reconnects backing off
+to max_backoff, never more often than one per max_backoff, not one every
 half second.
 
 Everything for the healer goes through one bounded queue to one sender, so
@@ -114,9 +115,6 @@ MAX_BATCH_SENDS = 5
 #: session is taken as lost. The healer answers every heartbeat, so a live
 #: healer is never silent that long.
 IDLE_HEARTBEATS = 3
-#: How long a session must stay up, in seconds, for the backoff to start
-#: over after it.
-STABLE_SESSION = 10.0
 #: The most messages the healer may send in a minute (counted in fixed
 #: windows on the monotonic clock). A healer sends about one message per
 #: heartbeat and per batch, and its treatment requests are rate limited; past
@@ -395,7 +393,7 @@ class Link:
 
     async def _run_session(self) -> str:
         """One connection: 'refused', 'flooded', 'ready' (it got that far and
-        stayed up STABLE_SESSION seconds), 'brief' (it got that far, for less)
+        stayed up max_backoff seconds), 'brief' (it got that far, for less)
         or 'failed'."""
         self._set_status("connecting", "")
         channel = self._channel()
@@ -444,7 +442,9 @@ class Link:
             log.debug("heals: healer link: %s: %s", type(err).__name__, quoted(err))
         finally:
             channel.close()
-        if reached == "ready" and self._clock() - welcomed < STABLE_SESSION:
+        # Stable once up max_backoff: a healer that ends sessions sooner can't
+        # make the probe reconnect more often than the longest backoff would.
+        if reached == "ready" and self._clock() - welcomed < self.max_backoff:
             return "brief"  # backs off like a failure
         return reached
 

@@ -716,7 +716,7 @@ def test_the_backoff_starts_over_only_after_a_stable_session() -> None:
     assert link._retry("ready", 4.0) == (0.5, 1.0)
 
 
-def test_a_session_up_less_than_stable_session_is_brief(monkeypatch) -> None:
+def test_a_session_up_less_than_max_backoff_is_brief(monkeypatch) -> None:
     clock = [0.0]
     link = link_for(clock=lambda: clock[0])
 
@@ -749,7 +749,8 @@ def test_a_session_up_less_than_stable_session_is_brief(monkeypatch) -> None:
     monkeypatch.setattr(link, "_channel", lambda: types.SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(link, "_await_welcome", welcome)
     monkeypatch.setattr(link, "_serve", serve)
-    for seconds, outcome in ((1.0, "brief"), (_link.STABLE_SESSION, "ready")):
+    # Stable once up max_backoff (30 s here), the rule of every heals SDK.
+    for seconds, outcome in ((1.0, "brief"), (10.0, "brief"), (29.9, "brief"), (30.0, "ready")):
         up[0] = seconds
         assert asyncio.run(link._run_session()) == outcome
 
