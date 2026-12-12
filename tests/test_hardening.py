@@ -513,8 +513,9 @@ def test_busy_refusals_are_logged_sampled(caplog, monkeypatch) -> None:
 
 def test_after_max_bad_signatures_steps_are_refused_unchecked(signer, monkeypatch) -> None:
     now = [datetime.now(UTC)]
+    mono = [0.0]
     state, bump = counter()
-    ex = executor(signer, {"bump": bump}, now=lambda: now[0])
+    ex = executor(signer, {"bump": bump}, now=lambda: now[0], monotonic=lambda: mono[0])
     other = mldsa.MLDSA87PrivateKey.generate()
     for _ in range(heals_treat.MAX_BAD_SIGNATURES):
         bad = ex.handle(signer.envelope(signer.step(), key=other), "s-1")
@@ -527,6 +528,7 @@ def test_after_max_bad_signatures_steps_are_refused_unchecked(signer, monkeypatc
     assert not checked
     assert state[0] == 0
     now[0] += timedelta(minutes=1, seconds=1)
+    mono[0] += 61
     assert ex.handle(
         signer.sign(issued=now[0], expires=now[0] + timedelta(seconds=60)), "s-1"
     ).outcome == (pb.OUTCOME_APPLIED)
@@ -554,22 +556,92 @@ def test_a_rate_limit_of_zero_refuses_every_step(signer) -> None:
     assert state[0] == 0
 
 
+class Clocks:
+    """A wall clock and a monotonic one, moved by hand."""
+
+    def __init__(self) -> None:
+        self.wall = datetime.now(UTC)
+        self.mono = 1000.0
+
+    def advance(self, seconds: float) -> None:
+        self.wall += timedelta(seconds=seconds)
+        self.mono += seconds
+
+    def executor(self, signer: Signer, remedies: dict[str, heals.Remedy]) -> Executor:
+        return executor(signer, remedies, now=lambda: self.wall, monotonic=lambda: self.mono)
+
+    def sign(self, signer: Signer, **kw: Any) -> pb.SignedEnvelope:
+        """A step issued now by a healer whose clock is right."""
+        return signer.sign(issued=self.wall, expires=self.wall + timedelta(seconds=60), **kw)
+
+
 def test_a_clock_stepped_back_does_not_readmit_a_forgotten_nonce(signer) -> None:
     """A wall clock stepped back past the time a nonce was forgotten at doesn't
-    make its step fresh again: the executor's time never moves back."""
-    start = datetime.now(UTC)
-    now = [start]
+    make its step fresh again: a forgotten nonce leaves its step's expiry as
+    a floor, and a step that expires at or before it is a replay."""
+    clocks = Clocks()
     state, bump = counter()
-    ex = executor(signer, {"bump": bump}, now=lambda: now[0])
-    env = signer.sign(issued=start, expires=start + timedelta(seconds=60))
+    ex = clocks.executor(signer, {"bump": bump})
+    start = clocks.wall
+    env = clocks.sign(signer)
     assert ex.handle(env, "s-1").outcome == pb.OUTCOME_APPLIED
     # Later, past the step's expiry, any step makes the executor forget its
     # nonce; then the clock steps back.
-    now[0] = start + timedelta(minutes=10)
+    clocks.advance(600)
     ex.handle(pb.SignedEnvelope(key_id="nobody"), "s-1")
     assert not ex._nonces
-    now[0] = start
-    assert ex.handle(env, "s-1").reject_reason == pb.REJECT_REASON_EXPIRED
+    clocks.wall = start
+    assert ex.handle(env, "s-1").reject_reason == pb.REJECT_REASON_REPLAY
+    assert state[0] == 1
+
+
+def test_a_clock_stepped_back_keeps_nonces_however_far(signer) -> None:
+    """Nonces age by the monotonic clock: a wall clock stepped back doesn't
+    keep them longer, nor one stepped forward forget them sooner."""
+    clocks = Clocks()
+    state, bump = counter()
+    ex = clocks.executor(signer, {"bump": bump})
+    env = clocks.sign(signer)
+    assert ex.handle(env, "s-1").outcome == pb.OUTCOME_APPLIED
+    clocks.wall += timedelta(days=365)
+    ex.handle(pb.SignedEnvelope(key_id="nobody"), "s-1")
+    assert len(ex._nonces) == 1
+    clocks.wall -= timedelta(days=365)
+    assert ex.handle(env, "s-1").reject_reason == pb.REJECT_REASON_REPLAY
+    assert state[0] == 1
+
+
+def test_a_clock_jumped_forward_and_corrected_does_not_lock_treatments_out(signer) -> None:
+    """The audit's case (F-45df5249af): one step handled while the wall clock
+    was far ahead used to set a time the executor never went back from, so
+    every later step was expired, then rate limited."""
+    clocks = Clocks()
+    state, bump = counter()
+    ex = clocks.executor(signer, {"bump": bump})
+    clocks.wall += timedelta(days=1)  # spoofed NTP
+    for _ in range(heals_treat.MAX_BAD_SIGNATURES):
+        ex.handle(signer.sign(), "s-1")  # dated by the healer's right clock
+    clocks.wall -= timedelta(days=1)  # corrected
+    clocks.advance(61)  # the bad-signature window passes
+    assert ex.handle(clocks.sign(signer), "s-1").outcome == pb.OUTCOME_APPLIED
+    assert state[0] == 1
+
+
+def test_a_probe_started_with_the_clock_ahead_admits_steps_once_corrected(signer) -> None:
+    """The audit's case (X-8169e1c420): the start time was one wall-clock
+    reading, so a clock ahead at start refused every step until real time
+    passed it."""
+    clocks = Clocks()
+    right = clocks.wall
+    clocks.wall += timedelta(days=1)  # ahead while the probe starts
+    state, bump = counter()
+    ex = clocks.executor(signer, {"bump": bump})
+    clocks.wall = right
+    clocks.advance(5)
+    assert ex.handle(clocks.sign(signer), "s-1").outcome == pb.OUTCOME_APPLIED
+    # A step issued before the start is still refused.
+    old = signer.sign(issued=clocks.wall - timedelta(seconds=10))
+    assert ex.handle(old, "s-1").reject_reason == pb.REJECT_REASON_EXPIRED
     assert state[0] == 1
 
 

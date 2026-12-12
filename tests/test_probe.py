@@ -405,6 +405,7 @@ def test_forward_only_and_async_remedies(signer) -> None:
 def test_undo_values_are_bounded_by_count_and_age(signer) -> None:
     _, tally, remedies = executor_for(signer)
     clock = [datetime.now(UTC)]
+    mono = [0.0]
     ex = Executor(
         patient="payments",
         keys=adm.read_pinned([signer.path]),
@@ -412,6 +413,7 @@ def test_undo_values_are_bounded_by_count_and_age(signer) -> None:
         per_minute=50,
         timeout=0.3,
         now=lambda: clock[0],
+        monotonic=lambda: mono[0],
         max_undo=2,
     )
 
@@ -433,6 +435,7 @@ def test_undo_values_are_bounded_by_count_and_age(signer) -> None:
 
     # Past UNDO_TTL the rest is forgotten too.
     clock[0] += heals_treat.UNDO_TTL
+    mono[0] += heals_treat.UNDO_TTL.total_seconds()
     assert rollback(refs[1]).reject_reason == pb.REJECT_REASON_INVALID_PARAMS
     assert ex._undo == {}
     assert tally.count == 3 - 1
@@ -659,7 +662,7 @@ def test_no_replay_after_a_restart(signer) -> None:
     issued = datetime.now(UTC) - timedelta(minutes=1)
     env = signer.sign(issued=issued)
     first, tally, _ = executor_for(signer)
-    first._started = issued - timedelta(minutes=1)  # running before the step
+    first._started -= 120  # running since before the step
     assert first.handle(env, "s-1").outcome == pb.OUTCOME_APPLIED
     restarted, _, _ = executor_for(signer)
     assert restarted.handle(env, "s-1").reject_reason == pb.REJECT_REASON_EXPIRED

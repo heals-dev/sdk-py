@@ -67,6 +67,9 @@ MAX_UNDO = 1000
 #: How long an undo value is kept. The healer rolls back within its settle
 #: window, minutes after the apply.
 UNDO_TTL = timedelta(hours=24)
+#: How long a spent nonce is kept, in seconds (monotonic): past the longest a
+#: step may be valid, and the skew either side of it.
+NONCE_KEPT = (adm.MAX_LIFETIME + 2 * adm.SKEW).total_seconds()
 #: Bad signatures in a minute past which steps are refused unchecked.
 MAX_BAD_SIGNATURES = 10
 #: Refusals that cost a signature check and run nothing: a bad signature, and
@@ -90,7 +93,7 @@ _OVERRAN = "overran deadline"
 class _Undo:
     remedy: str
     undo: Any
-    at: datetime
+    at: float  # when it was kept, monotonic
     seq: int = 0  # the order of the applies: the highest is the newest
 
 
@@ -112,6 +115,7 @@ class Executor:
         timeout: float = 10.0,
         allowed: tuple[str, ...] = adm.DEFAULT_ALLOWED,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        monotonic: Callable[[], float] = time.monotonic,
         max_overrunning: int = 4,
         max_undo: int = MAX_UNDO,
         undo_ttl: timedelta = UNDO_TTL,
@@ -128,20 +132,31 @@ class Executor:
         self._per_minute = max(per_minute, 0)
         self._timeout = timeout if timeout > 0 else 10.0
         self._allowed = allowed
+        # The wall clock is read only to judge a step's times against the
+        # healer's. Everything the executor keeps (nonces, the rate windows,
+        # undo values) ages by the monotonic clock, so a wall clock stepped
+        # forward or back (NTP, a VM resume) leaves no lasting state behind.
         self._now = now
+        self._monotonic = monotonic
         self._lock = threading.Lock()
-        # The latest time a step was handled at. The time handle goes by never
-        # moves back past it: a nonce is forgotten once that time is past its
-        # expiry, so a wall clock stepped back (NTP, a VM resume) must not
-        # make its step fresh again.
-        self._latest: datetime | None = None
-        self._nonces: dict[bytes, datetime] = {}
-        # Steps issued before the store started are refused, so a restart (an
-        # empty store) can't readmit a step that already ran.
-        self._started = now()
-        self._recent: list[datetime] = []
+        # Spent nonces: when each was seen (monotonic) and its step's expiry.
+        # One is forgotten NONCE_KEPT after it was seen, by when its step has
+        # expired whatever the clocks say; _forgotten_until then keeps the
+        # latest expiry forgotten, and a step that expires at or before it is
+        # a replay (adm.Context.forgotten_until). That expiry is the healer's,
+        # signed: no reading of this host's clock can make a forgotten step
+        # fresh again.
+        self._nonces: dict[bytes, tuple[float, datetime]] = {}
+        self._forgotten_until: datetime | None = None
+        # When the store started (monotonic): steps issued before it are
+        # refused, so a restart (an empty store) can't readmit a step that
+        # already ran. Its wall time is worked out for each step from the
+        # time elapsed since, so a clock that was wrong at start and is
+        # corrected later doesn't keep refusing every step.
+        self._started = monotonic()
+        self._recent: list[float] = []
         # When steps with a bad signature came, within the last minute.
-        self._bad: list[datetime] = []
+        self._bad: list[float] = []
         self._refused = 0
         # Oldest first (insertion order), bounded by count and age.
         self._undo: dict[str, _Undo] = {}
@@ -180,10 +195,8 @@ class Executor:
             if not live():
                 return self._refuse(envelope, None, adm.Reason.REPLAY, "its session ended")
             now = self._now()
-            if self._latest is not None and now < self._latest:
-                now = self._latest
-            self._latest = now
-            self._prune(now)
+            mono = self._monotonic()
+            self._prune(mono)
             # A flood of bad signatures is refused without checking each one.
             if len(self._bad) >= MAX_BAD_SIGNATURES:
                 return self._refuse(
@@ -207,25 +220,26 @@ class Executor:
                     within_limits=lambda _s: len(self._recent) < self._per_minute,
                     validate=validate,
                     allowed_algorithms=self._allowed,
-                    store_started_at=self._started,
+                    store_started_at=now - timedelta(seconds=mono - self._started),
                     session_id=session,
+                    forgotten_until=self._forgotten_until,
                 ),
             )
             # A step refused past the session check spends its nonce as well:
             # sent again later in the session, it is a replay, not a second chance.
             if step is not None and adm.spends_nonce(step, reason):
-                self._nonces[step.nonce] = step.expires_at.ToDatetime(tzinfo=UTC) + adm.SKEW
+                self._nonces[step.nonce] = (mono, step.expires_at.ToDatetime(tzinfo=UTC))
             if reason is not None or step is None:
                 reason = reason or adm.Reason.BAD_SIGNATURE
                 if reason in _COSTLY:
-                    self._bad.append(now)
+                    self._bad.append(mono)
                 elif reason == adm.Reason.INVALID_PARAMS:
                     # Refused by validation, which comes after the rate limit
                     # and may run the remedy's own validate: it counts as a
                     # step, so refused ones can't repeat it without limit.
-                    self._recent.append(now)
+                    self._recent.append(mono)
                 return self._refuse(envelope, step, reason)
-            self._recent.append(now)
+            self._recent.append(mono)
             # Validation may have taken a while: the switch is read again
             # right before the remedy (or rollback) runs.
             if self._kill.is_set():
@@ -408,7 +422,7 @@ class Executor:
         while len(self._undo) >= self._max_undo:
             del self._undo[min(self._undo, key=lambda r: self._undo[r].seq)]
         self._seq += 1
-        self._undo[ref] = _Undo(remedy=remedy, undo=undo, at=self._now(), seq=self._seq)
+        self._undo[ref] = _Undo(remedy=remedy, undo=undo, at=self._monotonic(), seq=self._seq)
 
     def _keep_late(self, ref: str, remedy: str, undo: Any) -> None:
         """A remedy reported FAILED for overrunning has completed after all:
@@ -508,11 +522,19 @@ class Executor:
             return asyncio.run(_within(value, left))
         return value
 
-    def _prune(self, now: datetime) -> None:
-        self._nonces = {n: until for n, until in self._nonces.items() if until >= now}
-        self._recent = [t for t in self._recent if now - t < timedelta(minutes=1)]
-        self._bad = [t for t in self._bad if now - t < timedelta(minutes=1)]
-        self._undo = {r: u for r, u in self._undo.items() if now - u.at < self._undo_ttl}
+    def _prune(self, now: float) -> None:
+        """Forgets what has aged out, by the monotonic clock (now)."""
+        kept: dict[bytes, tuple[float, datetime]] = {}
+        for nonce, (seen, expires) in self._nonces.items():
+            if now - seen <= NONCE_KEPT:
+                kept[nonce] = (seen, expires)
+            elif self._forgotten_until is None or expires > self._forgotten_until:
+                self._forgotten_until = expires
+        self._nonces = kept
+        self._recent = [t for t in self._recent if now - t < 60]
+        self._bad = [t for t in self._bad if now - t < 60]
+        ttl = self._undo_ttl.total_seconds()
+        self._undo = {r: u for r, u in self._undo.items() if now - u.at < ttl}
 
 
 async def _within(value: Any, left: float) -> Any:

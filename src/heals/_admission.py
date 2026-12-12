@@ -115,6 +115,11 @@ class Context:
     #: a new session, so a captured step can't run again, whatever its times
     #: say (protocol 1.3). Empty admits nothing.
     session_id: str = ""
+    #: The latest expires_at of a step whose nonce the probe has forgotten.
+    #: A step that expires at or before it is a replay: its nonce may be one
+    #: of those forgotten, whatever the probe's clock says now. None sets no
+    #: bound.
+    forgotten_until: datetime | None = None
 
 
 def admit(
@@ -129,6 +134,7 @@ def admit(
         (lambda: _fresh(step, ctx.now, ctx.store_started_at), Reason.EXPIRED),
         (lambda: bool(ctx.session_id) and step.session_id == ctx.session_id, Reason.REPLAY),
         (lambda: not ctx.seen_nonce(step.nonce), Reason.REPLAY),
+        (lambda: not _forgotten(step, ctx.forgotten_until), Reason.REPLAY),
         (lambda: ctx.registered(step.remedy), Reason.UNKNOWN_REMEDY),
         (lambda: not ctx.kill_switch, Reason.KILL_SWITCH),
         (lambda: ctx.within_limits(step), Reason.RATE_LIMITED),
@@ -187,6 +193,10 @@ def _fresh(step: pb.TreatmentStep, now: datetime, store_started: datetime | None
         and expires - issued <= MAX_LIFETIME
         and (store_started is None or issued >= store_started)
     )
+
+
+def _forgotten(step: pb.TreatmentStep, until: datetime | None) -> bool:
+    return until is not None and step.expires_at.ToDatetime(tzinfo=UTC) <= until
 
 
 def _valid(ctx: Context, step: pb.TreatmentStep) -> bool:
