@@ -185,14 +185,18 @@ def _signature_valid(key: Key, payload: bytes, signature: bytes) -> bool:
 def _fresh(step: pb.TreatmentStep, now: datetime, store_started: datetime | None) -> bool:
     if not step.HasField("expires_at") or not step.HasField("issued_at"):
         return False
-    issued = step.issued_at.ToDatetime(tzinfo=UTC)
-    expires = step.expires_at.ToDatetime(tzinfo=UTC)
-    return (
-        now <= expires + SKEW
-        and issued <= now + SKEW
-        and expires - issued <= MAX_LIFETIME
-        and (store_started is None or issued >= store_started)
-    )
+    # A time a datetime can't hold, or can't hold plus SKEW, is not fresh.
+    try:
+        issued = step.issued_at.ToDatetime(tzinfo=UTC)
+        expires = step.expires_at.ToDatetime(tzinfo=UTC)
+        return (
+            now <= expires + SKEW
+            and issued <= now + SKEW
+            and expires - issued <= MAX_LIFETIME
+            and (store_started is None or issued >= store_started)
+        )
+    except OverflowError, ValueError:
+        return False
 
 
 def _forgotten(step: pb.TreatmentStep, until: datetime | None) -> bool:

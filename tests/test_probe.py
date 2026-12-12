@@ -706,6 +706,18 @@ def test_a_step_without_issued_at_is_expired(signer) -> None:
     assert ex.handle(signer.envelope(step), "s-1").reject_reason == pb.REJECT_REASON_EXPIRED
 
 
+def test_a_step_expiring_at_the_end_of_time_is_expired_not_an_error(signer) -> None:
+    """A signed expires_at at the last second a datetime holds, or past it,
+    is refused as expired: adding the clock skew doesn't raise."""
+    ex, tally, _ = executor_for(signer)
+    for seconds in (253_402_300_799, 2**62):
+        step = signer.step()
+        step.expires_at.seconds = seconds
+        result = ex.handle(signer.envelope(step), "s-1")
+        assert result.reject_reason == pb.REJECT_REASON_EXPIRED, seconds
+    assert tally.count == 0
+
+
 def test_an_undo_is_used_up_when_its_rollback_starts(signer) -> None:
     release = threading.Event()
     calls: list[Any] = []
