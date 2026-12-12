@@ -66,7 +66,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   revoked is refused too. The CRL (PEM or DER) is read at every handshake,
   so replacing the file takes effect at the next connection. A CRL that
   can't be read, isn't signed by the certificate's issuer, or is past its
-  next update refuses the healer: it fails closed. The certificate (and
+  next update refuses the healer: it fails closed. The file may hold more
+  CRLs (PEM blocks): each intermediate CA in the healer's chain whose
+  issuer has a CRL there is checked against it, so an intermediate revoked
+  by the CA above it is refused. The certificate (and
   CRL) is checked only at the handshake, so a session lasts at most an
   hour (less up to 10% jitter) and then reconnects: a revocation or an
   expiry reaches a session already open within the hour, however well its
@@ -87,7 +90,11 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   message makes the probe decode small), the healer may send at most 1000
   messages and 20 000 HTTP/2 frames a minute, counted across reconnects
   (past that the session ends and the probe reconnects after the longest
-  backoff; frames are counted before they are parsed), at most 16 SETTINGS
+  backoff; frames are counted before they are parsed, and every read from
+  the socket counts as at least one, so a frame sent in tiny pieces costs
+  one per piece; the first ack after each send of a batch answers the
+  probe's own send and isn't counted, so a flood of signals can't end an
+  honest healer's session), at most 16 SETTINGS
   frames of at most 16 settings each on one connection (h2 keeps every
   setting id, so more would make each later frame cost more; past that the
   connection is dropped unparsed), a step refused before its signature is
@@ -130,8 +137,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   60 s, so it can't switch that check off; and a session's connection is
   dropped, not closed, when it ends, also one the HTTP/2 library already
   closed (on GOAWAY, or a protocol error), so nothing waits in memory for a
-  healer that stopped reading. Treatment results go out
-  before signals, and one flush sends at most the signals buffered when it
+  healer that stopped reading. Treatment results and heartbeats go out
+  before signals, heartbeats on their own clock (not after a flush or a
+  resend), and one flush sends at most the signals buffered when it
   started, so a flood of signals can't hold back results and heartbeats. A
   batch carries at most 1 MiB; a signal over 64 KiB encoded, or one that
   can't be encoded inside its batch, is dropped and counted as it is
@@ -196,7 +204,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   never a refusal. A remedy thread that can't be started fails the step, and
   a rollback that never started (no thread, four overrunning remedies still
   running, or its deadline passed first) keeps its undo. A remedy is never started once its deadline has
-  passed, and a coroutine remedy is cancelled at its deadline. Undo data
+  passed, and a coroutine remedy is cancelled at its deadline (what it did
+  before may stay, so it counts as a change: no older step is rolled back
+  here over it). Undo data
   stays here; the healer only holds an opaque reference, which is used up
   when its rollback starts, so even a rollback that fails or overruns never
   runs twice. At most 1000 undo values are kept, each for at most 24 hours;

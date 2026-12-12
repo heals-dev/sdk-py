@@ -367,3 +367,49 @@ def test_revoked_checks_the_issuer_name_and_needs_a_chain(pki: Pki, tmp_path: Pa
     assert "not from" in str(_tls.revoked(path, [leaf.public_bytes(der), ca.public_bytes(der)]))
     assert _tls.revoked(pki.crl(), []) == "no verified chain"
     assert _tls._der(b"x") == b"x"
+
+
+def _crl_pem(issuer: str, key: ec.EllipticCurvePrivateKey, *serials: int) -> bytes:
+    now = datetime.now(UTC)
+    builder = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(_name(issuer))
+        .last_update(now - timedelta(minutes=2))
+        .next_update(now + timedelta(hours=1))
+    )
+    for serial in serials:
+        builder = builder.add_revoked_certificate(
+            x509.RevokedCertificateBuilder()
+            .serial_number(serial)
+            .revocation_date(now - timedelta(minutes=1))
+            .build()
+        )
+    return builder.sign(key, hashes.SHA384()).public_bytes(serialization.Encoding.PEM)
+
+
+def test_a_revoked_intermediate_ca_is_refused(tmp_path: Path) -> None:
+    """With an intermediate CA, the CRL file may hold the root's CRL too: an
+    intermediate the root has revoked is refused, though the intermediate's
+    own CRL doesn't list the healer. Without the root's CRL the intermediate
+    is not checked, and the healer is still checked against its issuer's."""
+    root_key, inter_key, leaf_key = (ec.generate_private_key(ec.SECP384R1()) for _ in range(3))
+    root = _cert("heals test CA", root_key, "heals test CA", root_key, ca=True)
+    inter = _cert("heals intermediate", inter_key, "heals test CA", root_key, ca=True)
+    leaf = _cert("healer", leaf_key, "heals intermediate", inter_key)
+    der = serialization.Encoding.DER
+    chain = [c.public_bytes(der) for c in (leaf, inter, root)]
+    path = tmp_path / "crl.pem"
+
+    def check(*crls: bytes) -> str | None:
+        path.write_bytes(b"".join(crls))
+        return _tls.revoked(path, chain)
+
+    inter_crl = _crl_pem("heals intermediate", inter_key)
+    assert check(inter_crl, _crl_pem("heals test CA", root_key)) is None
+    assert check(inter_crl) is None
+    why = check(inter_crl, _crl_pem("heals test CA", root_key, inter.serial_number))
+    assert why is not None
+    assert "intermediate" in why
+    assert "not from" in str(check(_crl_pem("heals test CA", root_key)))
+    revoked = _crl_pem("heals intermediate", inter_key, leaf.serial_number)
+    assert check(revoked, _crl_pem("heals test CA", root_key)) == "revoked"

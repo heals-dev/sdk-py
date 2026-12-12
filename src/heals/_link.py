@@ -28,9 +28,10 @@ half second.
 
 Everything for the healer goes through one bounded queue to one sender, so
 a slow healer pushes back on the batching (signals then wait, bounded, in
-the buffer) instead of growing the queue. Treatment results go out first,
-and one flush sends at most the signals buffered when it started, so a
-flood of signals can't hold back results and heartbeats.
+the buffer) instead of growing the queue. Treatment results and heartbeats
+go out first, the heartbeats on their own clock, not after a flush or a
+resend, and one flush sends at most the signals buffered when it started,
+so a flood of signals can't hold back results and heartbeats.
 
 Each connection's Hello carries 16 fresh random bytes (probe_nonce); a
 Welcome whose session id doesn't start with their hex and a "." is not for
@@ -132,11 +133,15 @@ MAX_HEARTBEAT_SECONDS = 60
 #: batch, and its treatment requests are rate limited; past this the session
 #: ends and the reconnect waits the longest backoff, so a peer that floods
 #: the link without the signing key can't keep the service busy decoding.
+#: The first ack after each send of a pending batch is not counted: it
+#: answers the probe's own send, so the probe's sends (a flood of signals
+#: sends many batches) set how many come, and it costs a set lookup.
 MAX_HEALER_MESSAGES_PER_MINUTE = 1000
 #: The most HTTP/2 frames (DATA, PING, SETTINGS, ...) the healer may send in
 #: a minute, counted the same way, by their headers as they arrive (or by
 #: the h2 events they make, if more), so a frame h2 parses without an event
-#: counts too. A message of up to 64 KiB is
+#: counts too. Each read from the socket counts as at least one, so a frame
+#: sent in tiny pieces costs a unit per piece, as each is parsed. A message of up to 64 KiB is
 #: a few frames; one cut into tiny DATA frames, or a stream of PINGs, is
 #: many, each parsed here in Python: past this the connection is dropped as
 #: a flood.
@@ -189,10 +194,12 @@ class _FloodedError(Exception):
 
 
 class _Outbound(asyncio.Queue[pb.ProbeMessage]):
-    """The bounded queue to the healer: treatment results go out before
-    everything else. Signal batches wait in it encoded, and are decoded as
-    they are taken: decoded, compact data can take many times its encoded
-    size, so a full queue holds bytes, not a backlog of decoded batches."""
+    """The bounded queue to the healer: treatment results and heartbeats go
+    out before everything else, in the order they were put (a heartbeat
+    confirms the results sent before it; see _Unconfirmed). Signal batches
+    wait in it encoded, and are decoded as they are taken: decoded, compact
+    data can take many times its encoded size, so a full queue holds bytes,
+    not a backlog of decoded batches."""
 
     def _init(self, maxsize: int) -> None:
         self._queue: collections.deque[pb.ProbeMessage | bytes] = collections.deque()
@@ -200,7 +207,7 @@ class _Outbound(asyncio.Queue[pb.ProbeMessage]):
 
     def _put(self, item: pb.ProbeMessage) -> None:
         kind = item.WhichOneof("body")
-        if kind == "treatment_result":
+        if kind in ("treatment_result", "heartbeat"):
             self._first.append(item)
         elif kind == "signals":
             self._queue.append(item.SerializeToString())
@@ -364,6 +371,9 @@ class Link:
         self._pending: dict[int, _Kept] = {}
         self._resend: set[int] = set()
         self._sends: dict[int, int] = {}  # sends of each pending batch
+        # Pending batches sent and not yet answered by an ack: the first ack
+        # after a send isn't counted as the healer's message (see _read).
+        self._asked: set[int] = set()
         # After a reconnect: the oldest pending batch, sent alone, and the
         # ones held back until the healer acknowledges it (see _resend_pending).
         self._held: tuple[int, list[int]] | None = None
@@ -730,13 +740,15 @@ class Link:
                 raise ConnectionError(why) from None
             if msg is None:
                 return
-            if not self._counted(messages=1):
-                raise _FloodedError
             kind = msg.WhichOneof("body")
+            # An ack that answers a batch the probe sent is not counted (see
+            # MAX_HEALER_MESSAGES_PER_MINUTE): a flood of signals must not
+            # end an honest healer's session.
+            answered = kind == "batch_ack" and self._ack(msg.batch_ack)
+            if not answered and not self._counted(messages=1):
+                raise _FloodedError
             if kind == "heartbeat" and unconfirmed is not None:
                 unconfirmed.answered()
-            elif kind == "batch_ack":
-                self._ack(msg.batch_ack)
             elif kind == "treatment":
                 envelope = msg.treatment.envelope
                 if not self._admit_in_flight():
@@ -761,24 +773,29 @@ class Link:
                     await out.put(pb.ProbeMessage(treatment_result=busy))
 
     async def _tick(self, welcome: pb.Welcome, out: asyncio.Queue[pb.ProbeMessage]) -> None:
-        """Pending batches again, then a flush every flush_every and a
-        heartbeat (with retries) every heartbeat_seconds."""
+        """Pending batches again, then a flush every flush_every and, on its
+        own clock, a heartbeat every heartbeat_seconds: a flush or a resend
+        that takes long (a slow healer) doesn't hold the heartbeats back."""
         await self._resend_pending(out)
-        max_batch = welcome.max_batch_size or 500
-        beat_every = _heartbeat_every(welcome)
-        next_flush = time.monotonic() + self.flush_every
-        next_beat = time.monotonic() + beat_every
+        await asyncio.gather(
+            self._flushes(out, welcome.max_batch_size or 500),
+            self._beats(out, _heartbeat_every(welcome)),
+        )
+
+    async def _flushes(self, out: asyncio.Queue[pb.ProbeMessage], max_batch: int) -> None:
         while True:
-            await asyncio.sleep(max(0.0, min(next_flush, next_beat) - time.monotonic()))
-            now = time.monotonic()
-            if now >= next_flush:
-                await self._send_released(out)
-                await self._flush(out, max_batch)
-                next_flush = time.monotonic() + self.flush_every
-            if now >= next_beat:
-                await out.put(pb.ProbeMessage(heartbeat=pb.Heartbeat(at=_now())))
-                await self._resend_retries(out)
-                next_beat = now + beat_every
+            await asyncio.sleep(self.flush_every)
+            await self._send_released(out)
+            await self._flush(out, max_batch)
+
+    async def _beats(self, out: asyncio.Queue[pb.ProbeMessage], every: float) -> None:
+        """A heartbeat every `every` seconds, then the retries asked for."""
+        next_beat = time.monotonic() + every
+        while True:
+            await asyncio.sleep(max(0.0, next_beat - time.monotonic()))
+            next_beat = time.monotonic() + every
+            await out.put(pb.ProbeMessage(heartbeat=pb.Heartbeat(at=_now())))
+            await self._resend_retries(out)
 
     def _counted(self, *, messages: int = 0, frames: int = 0) -> bool:
         """Counts what the healer sent in this minute's window (fixed windows
@@ -1019,6 +1036,7 @@ class Link:
             self._next_batch += 1
             self._pending[sb.batch_id] = _Kept(sb.SerializeToString(), len(sb.signals), sb.dropped)
             self._sends[sb.batch_id] = 1
+            self._asked.add(sb.batch_id)
             if len(self._pending) > self.max_pending:
                 self._give_up(min(self._pending), "no ack for batch")
         self._warn_given_up()
@@ -1031,6 +1049,7 @@ class Link:
         self._release_held(batch_id)
         self._resend.discard(batch_id)
         self._sends.pop(batch_id, None)
+        self._asked.discard(batch_id)
         self._dropped += gone.signals + gone.dropped
         self._given_up.append((why, batch_id, gone.signals))
 
@@ -1051,6 +1070,7 @@ class Link:
                 self._give_up(i, f"no ack after {MAX_BATCH_SENDS} sends for batch")
                 continue
             self._sends[i] = self._sends.get(i, 0) + 1
+            self._asked.add(i)
             again.append(i)
         return again
 
@@ -1064,17 +1084,23 @@ class Link:
             if kept is not None:
                 await out.put(pb.ProbeMessage(signals=kept.batch()))
 
-    def _ack(self, ack: pb.BatchAck) -> None:
+    def _ack(self, ack: pb.BatchAck) -> bool:
+        """Takes a BatchAck: whether it answers a send of a pending batch,
+        the first ack since that send. The probe's sends bound how many such
+        acks come, so they are not counted as the healer's messages."""
         with self._lock:
             if ack.batch_id not in self._pending:
-                return
+                return False
+            answered = ack.batch_id in self._asked
+            self._asked.discard(ack.batch_id)
             if ack.retry:
                 self._resend.add(ack.batch_id)
-                return
+                return answered
             del self._pending[ack.batch_id]
             self._release_held(ack.batch_id)
             self._resend.discard(ack.batch_id)
             self._sends.pop(ack.batch_id, None)
+            return answered
 
     def _release_held(self, batch_id: int) -> None:
         """batch_id is acknowledged or given up: if it is the oldest sent alone
@@ -1109,6 +1135,7 @@ class Link:
                 unacked = [self._pending[i] for i in sorted(self._pending)]
                 self._pending.clear()
                 self._sends.clear()
+                self._asked.clear()
             self._resend.clear()
         self._warn_given_up()
         await self._send_pending(out, ids)
@@ -1273,7 +1300,11 @@ def bound_frames(connection: Connection, allowed: Callable[[int], bool]) -> None
     frames = _FrameCounter()
 
     def counted_feed(data: bytes) -> list[Any]:
-        n = frames.count(data)
+        # Every read counts as at least one frame: one that only continues a
+        # frame's payload is parsed too (h2 reads the buffered header again),
+        # so a frame sent in one-byte pieces can't cost a parse per piece
+        # uncounted.
+        n = max(frames.count(data), 1)
         if (
             frames.settings > MAX_HEALER_SETTINGS_FRAMES
             or frames.most_settings > MAX_HEALER_SETTINGS_PER_FRAME
@@ -1302,7 +1333,7 @@ def _results_queued(out: asyncio.Queue[pb.ProbeMessage]) -> bool:
     """Whether a treatment result waits in out (an _Outbound keeps them
     apart, ahead of everything else)."""
     if isinstance(out, _Outbound):
-        return bool(out._first)
+        return any(m.WhichOneof("body") == "treatment_result" for m in out._first)
     return any(m.WhichOneof("body") == "treatment_result" for m in out._queue)  # type: ignore[attr-defined]
 
 

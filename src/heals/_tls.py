@@ -18,12 +18,17 @@ With a CRL file (``crl_file``), the same check also refuses a healer
 certificate its issuer has revoked. The file is read again at every
 handshake, so replacing it takes effect at the next connection. It fails
 closed: a CRL that can't be read, isn't signed by the certificate's issuer,
-or is past its next update refuses the healer.
+or is past its next update refuses the healer. The file may hold several
+CRLs (PEM blocks): each intermediate CA in the verified chain whose issuer
+has a CRL there is checked against it too, so an intermediate revoked by
+the CA above it is refused (one whose issuer has none there is not).
 """
 
 from __future__ import annotations
 
 import ipaddress
+import itertools
+import re
 import socket
 import ssl
 import sys
@@ -108,38 +113,55 @@ def _der(cert: Any) -> bytes:
     return ssl.PEM_cert_to_DER_cert(cert.public_bytes())
 
 
+_PEM_CRL = re.compile(rb"-----BEGIN X509 CRL-----.+?-----END X509 CRL-----", re.DOTALL)
+
+
+def _read_crls(crl_file: str | Path) -> list[x509.CertificateRevocationList]:
+    """The CRLs in crl_file: PEM blocks, or else one DER CRL."""
+    data = Path(crl_file).read_bytes()
+    if not data.lstrip().startswith(b"-----"):
+        return [x509.load_der_x509_crl(data)]
+    blocks = _PEM_CRL.findall(data)
+    if not blocks:
+        msg = "no X509 CRL block"
+        raise ValueError(msg)
+    return [x509.load_pem_x509_crl(b) for b in blocks]
+
+
 def revoked(crl_file: str | Path, chain: list[bytes]) -> str | None:
-    """Why the leaf of chain (DER, leaf first, as verified) can't be taken
-    under the CRL in crl_file (PEM or DER), or None when it can: the CRL must
-    be readable, issued and signed by the leaf's issuer, not past its next
-    update, and must not list the leaf."""
+    """Why chain (DER, leaf first, as verified) can't be taken under the
+    CRLs in crl_file (PEM or DER), or None when it can. The leaf needs a CRL
+    from its issuer; each intermediate below the last (pinned) certificate
+    is checked against its issuer's CRL when the file holds one. A CRL used
+    must be signed by that issuer, not past its next update, and must not
+    list the certificate."""
     try:
-        data = Path(crl_file).read_bytes()
-        crl = (
-            x509.load_pem_x509_crl(data)
-            if data.lstrip().startswith(b"-----")
-            else x509.load_der_x509_crl(data)
-        )
+        crls = _read_crls(crl_file)
         certs = [x509.load_der_x509_certificate(c) for c in chain]
     except (OSError, ValueError) as err:
         return f"CRL {crl_file} can't be read: {err}"
     if not certs:
         return "no verified chain"
-    leaf = certs[0]
-    issuer = certs[1] if len(certs) > 1 else leaf
-    if crl.issuer != issuer.subject:
-        return f"CRL {crl_file} is not from the certificate's issuer"
-    try:
-        signed = crl.is_signature_valid(cast("Any", issuer.public_key()))
-    except TypeError, ValueError:
-        signed = False
-    if not signed:
-        return f"CRL {crl_file} is not signed by the certificate's issuer"
-    next_update = crl.next_update_utc
-    if next_update is not None and next_update < datetime.now(UTC):
-        return f"CRL {crl_file} is past its next update"
-    if crl.get_revoked_certificate_by_serial_number(leaf.serial_number) is not None:
-        return "revoked"
+    pairs = list(itertools.pairwise(certs)) or [(certs[0], certs[0])]
+    for i, (cert, issuer) in enumerate(pairs):
+        crl = next((c for c in crls if c.issuer == issuer.subject), None)
+        if crl is None:
+            if i == 0:
+                return f"CRL {crl_file} is not from the certificate's issuer"
+            continue
+        try:
+            signed = crl.is_signature_valid(cast("Any", issuer.public_key()))
+        except TypeError, ValueError:
+            signed = False
+        if not signed:
+            return f"CRL {crl_file} is not signed by the certificate's issuer"
+        next_update = crl.next_update_utc
+        if next_update is not None and next_update < datetime.now(UTC):
+            return f"CRL {crl_file} is past its next update"
+        if crl.get_revoked_certificate_by_serial_number(cert.serial_number) is not None:
+            return (
+                "revoked" if i == 0 else f"intermediate CA {cert.subject.rfc4514_string()} revoked"
+            )
     return None
 
 

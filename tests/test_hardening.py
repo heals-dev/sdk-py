@@ -238,15 +238,53 @@ def test_replies_waiting_to_go_out_are_bounded() -> None:
     assert len(calls) <= 4
 
 
-def test_results_go_out_before_signals() -> None:
+def test_results_and_heartbeats_go_out_before_signals() -> None:
+    """Results and heartbeats keep their order among themselves (a heartbeat
+    confirms the results sent before it), ahead of the batches."""
     out = _link._Outbound(8)
     out.put_nowait(pb.ProbeMessage(signals=pb.SignalBatch()))
     out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))
     out.put_nowait(pb.ProbeMessage(treatment_result=pb.TreatmentResult(treatment_id="t")))
     assert out.qsize() == 3
+    assert not _link._results_queued(_only_heartbeat())
+    assert out.get_nowait().WhichOneof("body") == "heartbeat"
     assert out.get_nowait().WhichOneof("body") == "treatment_result"
     assert out.get_nowait().WhichOneof("body") == "signals"
     assert out.full() is False
+
+
+def _only_heartbeat() -> asyncio.Queue[pb.ProbeMessage]:
+    out = _link._Outbound(8)
+    out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))
+    return out
+
+
+def test_a_long_flush_does_not_hold_back_heartbeats() -> None:
+    """A flush that takes longer than the heartbeat interval (a healer that
+    reads slowly) doesn't hold the heartbeat back until its last batch."""
+    link = link_for(flush_every=0.05)
+    n = 30  # about 4.5 s to send, at 150 ms a message
+    for i in range(n):
+        link.enqueue(pb.Signal(id=str(i)))
+    welcome = pb.Welcome(max_batch_size=1, heartbeat_seconds=1)
+    seen: list[str] = []
+
+    async def run() -> None:
+        out = _link._Outbound(2)
+        tick = asyncio.create_task(link._tick(welcome, out))
+        try:
+            while seen.count("signals") < n and "heartbeat" not in seen:
+                async with asyncio.timeout(30):
+                    msg = await out.get()
+                seen.append(msg.WhichOneof("body") or "")
+                await asyncio.sleep(0.15)
+        finally:
+            tick.cancel()
+
+    asyncio.run(run())
+    # Due after 1 s, about the 7th message: well before the flush's middle.
+    assert "heartbeat" in seen, f"the first heartbeat came after all {n} batches"
+    assert seen.index("heartbeat") <= n // 2, seen
 
 
 def test_a_flush_sends_only_what_was_buffered_when_it_started() -> None:
@@ -915,8 +953,8 @@ def test_the_queue_to_the_healer_holds_signal_batches_encoded() -> None:
     out.put_nowait(batch)
     out.put_nowait(pb.ProbeMessage(heartbeat=pb.Heartbeat()))
     assert isinstance(out._queue[0], bytes)
+    assert out.get_nowait().WhichOneof("body") == "heartbeat"  # goes first
     assert out.get_nowait() == batch
-    assert out.get_nowait().WhichOneof("body") == "heartbeat"
 
 
 def test_a_step_running_when_its_session_ends_is_handed_on_with_the_queued_ones() -> None:
@@ -1183,6 +1221,35 @@ def test_an_undelivered_step_is_not_rolled_back_under_a_newer_overrun(signer) ->
         assert state[0] == "x"
 
 
+def test_an_undelivered_step_is_not_rolled_back_over_a_cancelled_apply(signer) -> None:
+    """A coroutine remedy cancelled at its deadline may have changed the
+    state before it was: an older undelivered step is not rolled back over
+    it (the case of sdk-rs F-74339e2d69, a forward-only apply aborted)."""
+    state = ["original"]
+
+    def apply(params: heals.Params) -> str:
+        before = state[0]
+        state[0] = params["to"]
+        return before
+
+    def rollback(before: str) -> None:
+        state[0] = before
+
+    async def stuck(params: heals.Params) -> None:
+        state[0] = "stuck"
+        await asyncio.sleep(10)
+
+    setter = heals.Remedy(name="set", description="d", apply=apply, rollback=rollback)
+    forward = heals.Remedy(name="stuck", description="d", apply=stuck)
+    ex = executor(signer, {"set": setter, "stuck": forward}, timeout=0.1)
+    x = ex.handle(signer.sign(remedy="set", params={"to": "x"}), "s-1")
+    f = ex.handle(signer.sign(remedy="stuck", params={}), "s-1")
+    assert (f.outcome, f.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
+    ex.undelivered_many([x, f])
+    assert state[0] == "stuck", "X was undone over F"
+    assert x.undo_ref in ex._undo
+
+
 def gated_setter() -> tuple[list[str], dict[str, threading.Event], heals.Remedy]:
     """A remedy "set" that reads the state, waits for the event of its
     value if there is one, then sets it; its undo is the value it read."""
@@ -1438,15 +1505,72 @@ def test_frames_that_make_no_h2_event_count_towards_the_budget() -> None:
     assert connection.feed(settings)
     assert connection.feed(rst * 10) == []  # no events
     assert link._frames == 11
-    # Frames split across reads anywhere are counted once each.
+    # Frames split across reads anywhere are counted once each, and every
+    # read at least once: 7 frames in 19 reads of 5 bytes.
     data = rst * 7
     for i in range(0, len(data), 5):
         connection.feed(data[i : i + 5])
-    assert link._frames == 18
+    assert link._frames == 11 + 19
     limit = _link.MAX_HEALER_FRAMES_PER_MINUTE
-    connection.feed(rst * (limit - 18 + 1))
+    connection.feed(rst * (limit - 30 + 1))
     assert aborted
     assert link._frames_flooded
+
+
+def test_a_frame_sent_in_tiny_pieces_costs_a_unit_per_piece(monkeypatch) -> None:
+    """A read that only continues a frame's payload is parsed too (h2 reads
+    the buffered header again): each read counts as at least one frame, so
+    a 16 KiB DATA frame sent a byte at a time spends the budget."""
+    monkeypatch.setattr(_link, "MAX_HEALER_FRAMES_PER_MINUTE", 100)
+    link = link_for(clock=lambda: 0.0)
+    fed: list[bytes] = []
+    aborted: list[bool] = []
+    connection = types.SimpleNamespace(
+        feed=lambda data: fed.append(data) or [],
+        _transport=types.SimpleNamespace(abort=lambda: aborted.append(True)),
+    )
+    _link.bound_frames(connection, link._frames_allowed)  # type: ignore[arg-type]
+    # The header of a 16 KiB DATA frame on stream 1, then its payload.
+    connection.feed(b"\x00\x40\x00\x00\x00\x00\x00\x00\x01")
+    for _ in range(200):
+        connection.feed(b"\x00")
+    assert aborted
+    assert link._frames_flooded
+    assert len(fed) == 100  # the header and 99 pieces; the rest unparsed
+
+
+def test_acks_for_the_probes_own_batches_are_not_counted() -> None:
+    """The healer acks each batch: a flood of signals that makes more than
+    MAX_HEALER_MESSAGES_PER_MINUTE batches in a minute must not end an
+    honest healer's session. An ack that answers no send counts."""
+    limit = _link.MAX_HEALER_MESSAGES_PER_MINUTE
+    link = link_for(clock=lambda: 0.0)
+    link._acks = True
+    n = limit + 100
+
+    def read(acks: list[pb.BatchAck]) -> None:
+        left = list(acks)
+
+        class Call:
+            async def recv_message(self) -> pb.HealerMessage | None:
+                return pb.HealerMessage(batch_ack=left.pop(0)) if left else None
+
+        asyncio.run(link._read(Call(), asyncio.Queue(), set(), "s-1"))  # type: ignore[arg-type]
+
+    for i in range(n):  # sent and answered as they go
+        link._keep(pb.SignalBatch(signals=[pb.Signal(id=f"t{i}")]))
+        read([pb.BatchAck(batch_id=link._next_batch - 1)])
+    assert link._heard == 0
+    # Repeats, retries of a batch not sent again, and unknown ids count.
+    link._keep(pb.SignalBatch(signals=[pb.Signal(id="last")]))
+    last = link._next_batch - 1
+    read([pb.BatchAck(batch_id=last, retry=True)])
+    assert link._heard == 0
+    with pytest.raises(_link._FloodedError):
+        read(
+            [pb.BatchAck(batch_id=last, retry=True)] * (limit // 2)
+            + [pb.BatchAck(batch_id=10**9)] * (limit // 2 + 1)
+        )
 
 
 def test_a_real_session_over_the_frame_budget_ends_flooded(serve, monkeypatch) -> None:

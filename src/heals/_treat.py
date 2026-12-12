@@ -1,8 +1,9 @@
 """Admits and runs signed treatment steps, one at a time.
 
 Each remedy has a deadline (Config.remedy_timeout). A remedy is never started
-once its deadline has passed. An async remedy is cancelled at its deadline. A
-sync remedy can't be: Python can't stop a running thread, so one that
+once its deadline has passed. An async remedy is cancelled at its deadline;
+what it did before may stay, so it counts as a change (no older step is
+rolled back here over it). A sync remedy can't be: Python can't stop a running thread, so one that
 overruns is reported FAILED, with an undo_ref, and keeps its thread until it
 returns; if it still completes, its undo is kept under that ref (or rolled
 back here at once when that result was undelivered, unless another step
@@ -87,6 +88,7 @@ class _StartError(Exception):
 
 _NOT_STARTED = "deadline exceeded before the remedy started"
 _OVERRAN = "overran deadline"
+_DEADLINE = "deadline exceeded"
 
 
 @dataclass
@@ -473,6 +475,12 @@ class Executor:
                 result.detail = (
                     f"overran deadline; if it still completes, undo_ref {ref} rolls it back"
                 )
+            elif err == _DEADLINE:
+                # Cancelled at its deadline (a coroutine): what it did before,
+                # or handed to a thread, may stay. A change, so no older step
+                # is rolled back here over it.
+                self._seq += 1
+                result.outcome, result.detail = pb.OUTCOME_FAILED, err
             else:
                 result.outcome, result.detail = pb.OUTCOME_FAILED, err
         result.duration_ms = int((time.monotonic() - started) * 1000)
@@ -553,7 +561,7 @@ class Executor:
                     state["started"] = True
                 box["value"] = fn(left)
             except TimeoutError:
-                box["err"] = "deadline exceeded"
+                box["err"] = _DEADLINE
             except BaseException as err:  # noqa: BLE001 - any failure of a remedy is reported, never raised
                 # BaseException too: a remedy that exits with SystemExit,
                 # KeyboardInterrupt, GeneratorExit or a CancelledError from an
@@ -585,7 +593,7 @@ class Executor:
                     raise _StartError(_NOT_STARTED)
                 if not state["done"]:
                     state["late"] = True
-                    return (_OVERRAN if late is not None else "deadline exceeded"), None
+                    return (_OVERRAN if late is not None else _DEADLINE), None
         if "not_started" in box:
             raise _StartError(_NOT_STARTED)
         if "err" in box:
