@@ -530,3 +530,28 @@ def test_after_max_bad_signatures_steps_are_refused_unchecked(signer, monkeypatc
     assert ex.handle(
         signer.sign(issued=now[0], expires=now[0] + timedelta(seconds=60)), "s-1"
     ).outcome == (pb.OUTCOME_APPLIED)
+
+
+def test_a_rollback_refused_for_overrunning_remedies_keeps_its_undo(signer) -> None:
+    state, bump = counter()
+    release = threading.Event()
+    hang = heals.Remedy(
+        name="hang",
+        description="d",
+        apply=lambda _p: release.wait(5),
+        reversibility=heals.Reversibility.FORWARD_ONLY,
+    )
+    ex = executor(signer, {"bump": bump, "hang": hang}, max_overrunning=1, timeout=0.1)
+    applied = ex.handle(signer.sign(), "s-1")
+    assert ex.handle(signer.sign(remedy="hang"), "s-1").detail == "deadline exceeded"
+    rollback = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
+    refused = ex.handle(rollback, "s-1")
+    assert refused.detail == "earlier remedies still running past their deadline"
+    ex.undelivered(applied)  # refused the same way
+    assert state[0] == 1
+    release.set()
+    wait_until(lambda: ex._running == 0)
+    # Neither rollback started: the undo is still there.
+    again = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
+    assert ex.handle(again, "s-1").outcome == pb.OUTCOME_ROLLED_BACK
+    assert state[0] == 0

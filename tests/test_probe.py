@@ -546,7 +546,10 @@ def test_a_remedy_past_its_deadline_is_never_started(signer, monkeypatch) -> Non
         patient="payments", keys=adm.read_pinned([signer.path]), remedies=remedies, timeout=0.2
     )
     result = ex.handle(signer.sign(), "s-1")
-    assert (result.outcome, result.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
+    assert (result.outcome, result.detail) == (
+        pb.OUTCOME_FAILED,
+        "deadline exceeded before the remedy started",
+    )
     late[0].join()
     assert not ran.is_set()
 

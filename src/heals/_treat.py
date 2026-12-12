@@ -18,7 +18,9 @@ A remedy's error text goes out valid UTF-8 and cut to 200 characters; an
 error whose text can't be rendered is reported by its type name, and is
 still a failure. Anything that goes wrong after a remedy started is FAILED,
 never REJECTED. A thread that can't be started fails the step ("could not
-start"); a rollback that never started keeps its undo.
+start"); a rollback that never started (no thread, earlier remedies still
+running past their deadline, or its deadline passed before it got going)
+keeps its undo.
 
 Refusals are logged sampled: the first, then every 100th, with the count.
 After ``MAX_BAD_SIGNATURES`` bad signatures in a minute, further steps are
@@ -66,7 +68,11 @@ MAX_BAD_SIGNATURES = 10
 
 
 class _StartError(Exception):
-    """A remedy's thread could not be started: nothing ran."""
+    """A remedy never started (no thread, too many overrunning, or its
+    deadline passed first): nothing ran."""
+
+
+_NOT_STARTED = "deadline exceeded before the remedy started"
 
 
 @dataclass
@@ -331,22 +337,30 @@ class Executor:
 
     def _deadline(self, fn: Callable[[float], Any]) -> tuple[str | None, Any]:
         """Runs fn(seconds left) in a thread of its own, within the deadline:
-        (error text or None, value). fn is not started once the deadline has
-        passed. Raises _StartError when the thread can't be started."""
+        (error text or None, value). Raises _StartError when fn never started:
+        its thread can't be started, earlier remedies still run past their
+        deadline, or the deadline passed before the thread got going (then fn
+        is never started)."""
         deadline = time.monotonic() + self._timeout
         with self._run_lock:
             if self._running >= self._max_overrunning:
-                return "earlier remedies still running past their deadline", None
+                raise _StartError("earlier remedies still running past their deadline")
             self._running += 1
         finished = threading.Event()
         box: dict[str, Any] = {}
+        # Whether fn started, or the caller gave up on it first: decided once,
+        # under gate, so a caller that says "never started" is right.
+        gate = threading.Lock()
+        state = {"started": False, "abandoned": False}
 
         def work() -> None:
             try:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    box["err"] = "deadline exceeded before the remedy started"
-                    return
+                with gate:
+                    left = deadline - time.monotonic()
+                    if state["abandoned"] or left <= 0:
+                        box["not_started"] = True
+                        return
+                    state["started"] = True
                 box["value"] = fn(left)
             except TimeoutError:
                 box["err"] = "deadline exceeded"
@@ -370,7 +384,13 @@ class Executor:
                 self._running -= 1
             raise _StartError("could not start: " + describe(err)) from err
         if not finished.wait(self._timeout):
+            with gate:
+                if not state["started"]:
+                    state["abandoned"] = True
+                    raise _StartError(_NOT_STARTED)
             return "deadline exceeded", None
+        if "not_started" in box:
+            raise _StartError(_NOT_STARTED)
         if "err" in box:
             return box["err"], None
         if "value" not in box:

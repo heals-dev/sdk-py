@@ -132,7 +132,8 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   characters; an error whose text can't be rendered is reported by its type
   name, and anything that goes wrong once a remedy has started is a failure,
   never a refusal. A remedy thread that can't be started fails the step, and
-  a rollback that never started keeps its undo. A remedy is never started once its deadline has
+  a rollback that never started (no thread, four overrunning remedies still
+  running, or its deadline passed first) keeps its undo. A remedy is never started once its deadline has
   passed, and a coroutine remedy is cancelled at its deadline. Undo data
   stays here; the healer only holds an opaque reference, which is used up
   when its rollback starts, so even a rollback that fails or overruns never
