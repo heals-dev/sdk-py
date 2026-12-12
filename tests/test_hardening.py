@@ -670,21 +670,88 @@ def test_a_rollback_refused_for_overrunning_remedies_keeps_its_undo(signer) -> N
     assert state[0] == 0
 
 
-def test_a_reconnect_counts_a_send_only_for_the_oldest_pending_batch() -> None:
-    """The healer ends the stream on one batch it can't take: the batches
-    behind it, never read, are not given up with it."""
+def sent_ids(out: asyncio.Queue[pb.ProbeMessage]) -> list[int]:
+    ids = []
+    while not out.empty():
+        ids.append(out.get_nowait().signals.batch_id)
+    return ids
+
+
+def test_a_reconnect_sends_the_oldest_batch_alone_until_it_is_acknowledged() -> None:
+    """The audit's case (sdk-rs F-008e1d5f08): every reconnect sent the whole
+    backlog again, counting only the oldest, so a healer that ends each
+    session got up to max_pending batches each time, and a batch behind the
+    oldest was sent far more than MAX_BATCH_SENDS times. Now only the oldest
+    goes, every send counts, and the rest follow its ack."""
     link = link_for()
     link._acks = True
     out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
     for i in range(3):
         link.enqueue(pb.Signal(id=f"s{i}"))
         asyncio.run(link._flush(out, 500))
-    assert link.stats().pending == 3
-    for _ in range(SENDS):  # the 5th reconnect gives the oldest up
+    assert sent_ids(out) == [1, 2, 3]
+    for _ in range(SENDS - 1):  # the healer ends every session on batch 1
         asyncio.run(link._resend_pending(out))
-    assert link.stats().pending == 2
+        assert sent_ids(out) == [1]
+    assert link._sends == {1: SENDS, 2: 1, 3: 1}
+    # The 5th reconnect gives batch 1 up; batch 2 takes its turn, alone.
+    asyncio.run(link._resend_pending(out))
+    assert sent_ids(out) == [2]
     assert link.stats().dropped == 1
-    assert sorted(link._sends.values()) == [1, 1]
+    # Its ack releases the rest, sent (and counted) at the next flush.
+    link._ack(pb.BatchAck(batch_id=2))
+    asyncio.run(link._send_released(out))
+    assert sent_ids(out) == [3]
+    assert link._sends == {3: 2}
+    # An ack with retry doesn't release them.
+    asyncio.run(link._resend_pending(out))
+    link._ack(pb.BatchAck(batch_id=3, retry=True))
+    assert link._released == []
+
+
+def test_the_backoff_starts_over_only_after_a_stable_session() -> None:
+    """A session that ended soon after Welcome backs off like a failure."""
+    link = link_for(min_backoff=0.5, max_backoff=30)
+    assert link._retry("brief", 4.0) == (4.0, 8.0)
+    assert link._retry("ready", 4.0) == (0.5, 1.0)
+
+
+def test_a_session_up_less_than_stable_session_is_brief(monkeypatch) -> None:
+    clock = [0.0]
+    link = link_for(clock=lambda: clock[0])
+
+    class Call:
+        async def send_message(self, _msg: pb.ProbeMessage) -> None:
+            pass
+
+    class Open:
+        async def __aenter__(self) -> Call:
+            return Call()
+
+        async def __aexit__(self, *_: object) -> None:
+            pass
+
+    class Stub:
+        def __init__(self, _channel: object) -> None:
+            self.Connect = types.SimpleNamespace(open=Open)
+
+    async def welcome(_call: object) -> pb.Welcome:
+        return pb.Welcome(session_id=session)
+
+    async def serve(*_: object) -> None:
+        clock[0] += up[0]
+
+    up = [0.0]
+    session = (b"\x01" * 16).hex() + ".x"
+    monkeypatch.setattr(_link, "ProbeLinkStub", Stub)
+    monkeypatch.setattr(_link, "bound_receive", lambda *_: None)
+    monkeypatch.setattr(_link.os, "urandom", lambda n: b"\x01" * n)
+    monkeypatch.setattr(link, "_channel", lambda: types.SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(link, "_await_welcome", welcome)
+    monkeypatch.setattr(link, "_serve", serve)
+    for seconds, outcome in ((1.0, "brief"), (_link.STABLE_SESSION, "ready")):
+        up[0] = seconds
+        assert asyncio.run(link._run_session()) == outcome
 
 
 def test_a_log_handler_that_reports_signals_cant_deadlock_a_give_up() -> None:

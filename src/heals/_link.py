@@ -9,13 +9,17 @@ oldest are dropped and counted, and the count goes out with the next batch.
 Delivery: a healer that speaks protocol 1.2 says so in Welcome and then
 acknowledges batches. Each batch carries a batch_id and stays pending until
 its BatchAck; after a reconnect pending batches are sent again, oldest
-first; an ack with retry sends the batch again at the next heartbeat. The
-healer ignores signals it already has. Pending batches are bounded: past the
-bound the oldest is given up and reported as dropped, and so is a batch sent
+first: the oldest alone, and the rest once the healer acknowledges it; an
+ack with retry sends the batch again at the next heartbeat. The healer
+ignores signals it already has. Pending batches are bounded: past the bound
+the oldest is given up and reported as dropped, and so is a batch sent
 MAX_BATCH_SENDS times without an ack (one the healer can't take must not
-block the link for good). A reconnect counts a send only for the oldest
-pending batch, the one the healer stopped on; the batches behind it are sent
-again uncounted. They live in memory.
+block the link for good). Every send counts. They live in memory.
+
+The backoff between connections starts over only after a session that
+stayed up STABLE_SESSION seconds: a healer that ends every session soon
+after Welcome gets reconnects backing off to max_backoff, not one every
+half second.
 
 Everything for the healer goes through one bounded queue to one sender, so
 a slow healer pushes back on the batching (signals then wait, bounded, in
@@ -110,6 +114,9 @@ MAX_BATCH_SENDS = 5
 #: session is taken as lost. The healer answers every heartbeat, so a live
 #: healer is never silent that long.
 IDLE_HEARTBEATS = 3
+#: How long a session must stay up, in seconds, for the backoff to start
+#: over after it.
+STABLE_SESSION = 10.0
 #: The most messages the healer may send in a minute (counted in fixed
 #: windows on the monotonic clock). A healer sends about one message per
 #: heartbeat and per batch, and its treatment requests are rate limited; past
@@ -303,6 +310,11 @@ class Link:
         self._pending: dict[int, _Kept] = {}
         self._resend: set[int] = set()
         self._sends: dict[int, int] = {}  # sends of each pending batch
+        # After a reconnect: the oldest pending batch, sent alone, and the
+        # ones held back until the healer acknowledges it (see _resend_pending).
+        self._held: tuple[int, list[int]] | None = None
+        # Batches released by that ack, sent at the next flush.
+        self._released: list[int] = []
         # Batches given up, to be logged once the lock is released.
         self._given_up: list[tuple[str, int, int]] = []
         self._in_flight = 0
@@ -382,10 +394,13 @@ class Link:
         return Channel(self.host, self.port, ssl=self._tls, config=config)
 
     async def _run_session(self) -> str:
-        """One connection: 'refused', 'ready' (it got that far) or 'failed'."""
+        """One connection: 'refused', 'flooded', 'ready' (it got that far and
+        stayed up STABLE_SESSION seconds), 'brief' (it got that far, for less)
+        or 'failed'."""
         self._set_status("connecting", "")
         channel = self._channel()
         reached = "failed"
+        welcomed = 0.0
         try:
             async with ProbeLinkStub(channel).Connect.open() as call:
                 nonce = os.urandom(16)
@@ -411,7 +426,7 @@ class Link:
                         quoted(welcome.session_id),
                     )
                     return "failed"
-                reached = "ready"
+                reached, welcomed = "ready", self._clock()
                 self._set_status("ready", welcome.session_id)
                 with self._lock:
                     self._acks = _acknowledges(welcome.protocol_version)
@@ -429,6 +444,8 @@ class Link:
             log.debug("heals: healer link: %s: %s", type(err).__name__, quoted(err))
         finally:
             channel.close()
+        if reached == "ready" and self._clock() - welcomed < STABLE_SESSION:
+            return "brief"  # backs off like a failure
         return reached
 
     async def _await_welcome(self, call: _Call) -> pb.Welcome | None:
@@ -600,6 +617,7 @@ class Link:
             await asyncio.sleep(max(0.0, min(next_flush, next_beat) - time.monotonic()))
             now = time.monotonic()
             if now >= next_flush:
+                await self._send_released(out)
                 await self._flush(out, max_batch)
                 next_flush = time.monotonic() + self.flush_every
             if now >= next_beat:
@@ -826,6 +844,7 @@ class Link:
         the warning only waits in _given_up: a logging handler may report a
         signal, and enqueue takes the same lock (see _warn_given_up)."""
         gone = self._pending.pop(batch_id)
+        self._release_held(batch_id)
         self._resend.discard(batch_id)
         self._sends.pop(batch_id, None)
         self._dropped += gone.signals + gone.dropped
@@ -869,22 +888,38 @@ class Link:
                 self._resend.add(ack.batch_id)
                 return
             del self._pending[ack.batch_id]
+            self._release_held(ack.batch_id)
             self._resend.discard(ack.batch_id)
             self._sends.pop(ack.batch_id, None)
 
-    async def _resend_pending(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
-        """After Welcome: every pending batch again, oldest first. A healer that
-        no longer acknowledges gets them once, without ids.
+    def _release_held(self, batch_id: int) -> None:
+        """batch_id is acknowledged or given up: if it is the oldest sent alone
+        after a reconnect, the batches held behind it go at the next flush.
+        Under the lock."""
+        if self._held is not None and self._held[0] == batch_id:
+            self._released, self._held = self._held[1], None
 
-        Only the oldest is counted as one more send: a healer that ends the
-        stream on a batch it can't take does so on the oldest it hasn't
-        acknowledged, and the batches queued behind it were never read, so
-        they must not be given up with it."""
+    async def _resend_pending(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
+        """After Welcome: the pending batches again. A healer that no longer
+        acknowledges gets them all once, without ids.
+
+        Only the oldest goes at once; the rest are held back until the healer
+        acknowledges it (then each goes at the next flush; see _release_held). A
+        healer that ends the stream on a batch it can't take does so on the
+        oldest it hasn't acknowledged: so a reconnect costs it one batch, not
+        the whole backlog, and every send counts towards MAX_BATCH_SENDS
+        without giving up batches it never read. One given up moves the turn
+        on to the next."""
         unacked: list[_Kept] = []
         with self._lock:
+            self._held, self._released = None, []
             if self._acks:
                 ids = sorted(self._pending)
-                ids = self._again(ids[:1]) + ids[1:]
+                while ids and not self._again(ids[:1]):
+                    ids.pop(0)  # sent MAX_BATCH_SENDS times: given up
+                if ids:
+                    self._held = (ids[0], ids[1:])
+                ids = ids[:1]
             else:
                 ids = []
                 unacked = [self._pending[i] for i in sorted(self._pending)]
@@ -897,6 +932,15 @@ class Link:
             b = kept.batch()
             b.ClearField("batch_id")
             await out.put(pb.ProbeMessage(signals=b))
+
+    async def _send_released(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
+        """The batches held back after a reconnect, once the oldest was
+        acknowledged: each counted as one more send."""
+        with self._lock:
+            ids = self._again([i for i in self._released if i in self._pending])
+            self._released = []
+        self._warn_given_up()
+        await self._send_pending(out, ids)
 
     async def _resend_retries(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         with self._lock:
