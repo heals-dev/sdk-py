@@ -130,7 +130,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   switch is off: the healer marks the step unknown and freezes the patient
   for a person to look at, and without the undo_ref it can't roll back
   itself. A result whose send failed may have reached the healer: it is
-  logged, not rolled back. Results are not sent again after a reconnect.
+  logged, not rolled back. So is a result that was sent but not yet
+  confirmed when its session ended: a send is complete once the transport
+  has it, not the healer, and the healer's answer to the next heartbeat is
+  what confirms it. Results are not sent again after a reconnect.
 - **A remedy runs with a deadline** (10 s by default) in a thread of its own. A
   remedy that raises or overruns is reported to the healer as failed; it never
   takes the service down. Its error text goes out valid UTF-8 and cut to 200

@@ -49,7 +49,10 @@ healer takes it from no other. One that didn't go out before its session
 ended (the session ended while the step ran, or before the queued result
 was sent) is logged with its undo_ref, and an applied step is rolled back
 here (see ``Executor.undelivered``). A result whose send failed may have
-reached the healer: it is logged, and not rolled back.
+reached the healer: it is logged, and not rolled back. So is a result that
+was sent but not yet confirmed when the session ended: a send completes when
+the bytes are handed to the transport, not when the healer has them, and the
+healer's answer to the next heartbeat is what confirms them (_Unconfirmed).
 """
 
 from __future__ import annotations
@@ -105,6 +108,8 @@ MAX_BATCH_SENDS = 5
 #: session is taken as lost. The healer answers every heartbeat, so a live
 #: healer is never silent that long.
 IDLE_HEARTBEATS = 3
+#: Results sent but not yet confirmed (see _Unconfirmed) kept per session.
+MAX_UNCONFIRMED = 64
 
 _Call = Stream[pb.ProbeMessage, pb.HealerMessage]
 
@@ -148,6 +153,33 @@ class _Outbound(asyncio.Queue[pb.ProbeMessage]):
 
     def empty(self) -> bool:
         return not self._first and not self._queue
+
+
+class _Unconfirmed:
+    """One session's treatment results that went out but may not have been
+    read. The healer reads the stream in order and answers every heartbeat,
+    so its k-th answer proves our k-th heartbeat, and everything sent before
+    it, was read: a result is confirmed by the answer to the first heartbeat
+    sent after it. At most MAX_UNCONFIRMED are kept; the oldest is forgotten."""
+
+    def __init__(self) -> None:
+        self.beats_sent = 0
+        self.beats_answered = 0
+        self.results: collections.deque[tuple[int, pb.TreatmentResult]] = collections.deque(
+            maxlen=MAX_UNCONFIRMED
+        )
+
+    def sent(self, msg: pb.ProbeMessage) -> None:
+        kind = msg.WhichOneof("body")
+        if kind == "heartbeat":
+            self.beats_sent += 1
+        elif kind == "treatment_result" and msg.treatment_result.outcome != pb.OUTCOME_REJECTED:
+            self.results.append((self.beats_sent + 1, msg.treatment_result))
+
+    def answered(self) -> None:
+        self.beats_answered += 1
+        while self.results and self.results[0][0] <= self.beats_answered:
+            self.results.popleft()
 
 
 class Link:
@@ -333,17 +365,19 @@ class Link:
     ) -> None:
         """Until the stream ends: one sender, one reader, one clock."""
         treatments: set[asyncio.Task[Any]] = set()
+        unconfirmed = _Unconfirmed()
         with self._lock:
             self._live.add(welcome.session_id)
         tasks = [
-            asyncio.create_task(self._send(call, out)),
+            asyncio.create_task(self._send(call, out, unconfirmed)),
             asyncio.create_task(
                 self._read(
                     call,
                     out,
                     treatments,
                     welcome.session_id,
-                    IDLE_HEARTBEATS * float(max(welcome.heartbeat_seconds, 1)),
+                    unconfirmed=unconfirmed,
+                    idle=IDLE_HEARTBEATS * float(max(welcome.heartbeat_seconds, 1)),
                 )
             ),
             asyncio.create_task(self._tick(welcome, out)),
@@ -359,18 +393,36 @@ class Link:
             for task in (*tasks, *treatments):
                 task.cancel()
             await asyncio.gather(*tasks, *treatments, return_exceptions=True)
+            # Results sent but not confirmed may not have been read: logged,
+            # not rolled back (the healer may have them).
+            for _, r in unconfirmed.results:
+                log.warning(
+                    "heals: treatment result may not have reached the healer: "
+                    "treatment %s step %d %s undo_ref %s",
+                    quoted(r.treatment_id),
+                    r.step_index,
+                    pb.Outcome.Name(r.outcome),
+                    r.undo_ref,
+                )
             # Results queued but never sent can't reach the healer now.
             while not out.empty():
                 msg = out.get_nowait()
                 if msg.WhichOneof("body") == "treatment_result":
                     self._lost_soon(msg.treatment_result)
 
-    async def _send(self, call: _Call, out: asyncio.Queue[pb.ProbeMessage]) -> None:
+    async def _send(
+        self,
+        call: _Call,
+        out: asyncio.Queue[pb.ProbeMessage],
+        unconfirmed: _Unconfirmed | None = None,
+    ) -> None:
         while True:
             msg = await out.get()
             try:
                 async with asyncio.timeout(SEND_TIMEOUT):
                     await call.send_message(msg)
+                if unconfirmed is not None:
+                    unconfirmed.sent(msg)
             except BaseException:
                 if msg.WhichOneof("body") == "treatment_result":
                     r = msg.treatment_result
@@ -390,6 +442,8 @@ class Link:
         out: asyncio.Queue[pb.ProbeMessage],
         treatments: set[asyncio.Task[Any]],
         session: str,
+        *,
+        unconfirmed: _Unconfirmed | None = None,
         idle: float | None = None,
     ) -> None:
         """Reads until the stream ends; a healer silent for idle seconds (no
@@ -404,7 +458,9 @@ class Link:
             if msg is None:
                 return
             kind = msg.WhichOneof("body")
-            if kind == "batch_ack":
+            if kind == "heartbeat" and unconfirmed is not None:
+                unconfirmed.answered()
+            elif kind == "batch_ack":
                 self._ack(msg.batch_ack)
             elif kind == "treatment":
                 envelope = msg.treatment.envelope

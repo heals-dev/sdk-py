@@ -16,6 +16,7 @@ from google.protobuf import json_format
 
 import heals
 from heals import _admission as adm
+from heals import _link
 from heals import _treat as heals_treat
 from heals._link import Link
 from heals._pb import probe_pb2 as pb
@@ -895,3 +896,41 @@ def test_a_healer_that_answers_heartbeats_keeps_the_session(serve, started) -> N
     session = wait_until(lambda: p.status().session)
     time.sleep(4.5)
     assert p.status().session == session
+
+
+def test_a_result_sent_but_never_confirmed_is_logged(serve, started, signer, caplog) -> None:
+    """A result handed to the transport may still be lost; one the healer
+    never confirmed (by answering a later heartbeat) is logged with its
+    undo_ref when the session ends, and not rolled back."""
+    caplog.set_level("WARNING", logger="heals")
+    s = serve("deaf")
+    p, tally = probe_for(s.addr, signer)
+    started(p)
+    s.healer.next("hello")
+    s.healer.send(
+        pb.HealerMessage(
+            treatment=pb.TreatmentRequest(envelope=signer.sign(session_id=s.healer.session))
+        )
+    )
+    result = s.healer.results.get(timeout=5)
+    assert result.outcome == pb.OUTCOME_APPLIED
+    s.healer.next("hello", timeout=6)  # the silent session ended
+    line = wait_until(
+        lambda: [r for r in caplog.records if "may not have reached" in r.getMessage()]
+    )
+    assert result.undo_ref in line[0].getMessage()
+    assert tally.count == 1  # not rolled back
+
+
+def test_a_heartbeat_answer_confirms_the_results_sent_before_it() -> None:
+    u = _link._Unconfirmed()
+    applied = pb.TreatmentResult(outcome=pb.OUTCOME_APPLIED, undo_ref="r1")
+    beat = pb.ProbeMessage(heartbeat=pb.Heartbeat())
+    u.sent(beat)  # heartbeat 1
+    u.sent(pb.ProbeMessage(treatment_result=applied))
+    u.sent(pb.ProbeMessage(treatment_result=pb.TreatmentResult(outcome=pb.OUTCOME_REJECTED)))
+    u.answered()  # the answer to heartbeat 1, sent before the result
+    assert [r.undo_ref for _, r in u.results] == ["r1"]
+    u.sent(beat)  # heartbeat 2, after the result
+    u.answered()
+    assert not u.results
