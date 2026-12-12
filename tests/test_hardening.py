@@ -922,6 +922,39 @@ def test_undelivered_steps_are_rolled_back_newest_first(signer) -> None:
     assert state[0] == "original"
 
 
+def test_an_undelivered_step_is_not_rolled_back_over_a_newer_apply(signer, caplog) -> None:
+    """The audit's case (sdk-rs F-500a3e991b): step A's session ends while it
+    runs, step B of the next session gets the lock first and applies, then
+    A's leftover result is handed on. Undoing A would restore the state from
+    before A over B's effect, which the healer holds as applied: A is left,
+    and logged. A newer step of the same batch is still rolled back."""
+    state = ["original"]
+
+    def apply(params: heals.Params) -> str:
+        before, state[0] = state[0], params["to"]
+        return before
+
+    def rollback(before: str) -> None:
+        state[0] = before
+
+    setter = heals.Remedy(name="set", description="d", apply=apply, rollback=rollback)
+    ex = executor(signer, {"set": setter})
+    a1 = ex.handle(signer.sign(remedy="set", params={"to": "a1"}), "s-1")
+    b = ex.handle(signer.sign(remedy="set", params={"to": "b"}, session_id="s-2"), "s-2")
+    a2 = ex.handle(signer.sign(remedy="set", params={"to": "a2"}), "s-1")
+    with caplog.at_level(logging.WARNING, "heals"):
+        ex.undelivered_many([a1, a2])
+    assert state[0] == "b"  # a2 undone; a1 left under b
+    assert "a newer step has applied since" in caplog.text
+    # Once the healer rolls b back, nothing newer stands over a1.
+    back = ex.handle(
+        signer.sign(remedy="set", action=pb.ACTION_ROLLBACK, undo_ref=b.undo_ref, session_id="s-2"),
+        "s-2",
+    )
+    assert back.outcome == pb.OUTCOME_ROLLED_BACK
+    assert state[0] == "a1"
+
+
 def test_a_replayed_signed_step_counts_towards_the_verify_limit(signer, monkeypatch) -> None:
     """One validly signed step sent again and again is refused as a replay
     after a full signature check each time; those refusals close the gate

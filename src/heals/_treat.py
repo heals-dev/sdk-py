@@ -294,7 +294,12 @@ class Executor:
         """Several undelivered results (those a session left behind), rolled
         back as undelivered does, newest apply first and under one hold of
         the lock: each undo restores the state its apply found, so undoing
-        an older step first would let a newer undo bring its effect back."""
+        an older step first would let a newer undo bring its effect back.
+
+        One is not rolled back (it is logged) once a step from outside the
+        batch has applied after it, such as one from the next session that
+        ran first: its undo would overwrite that step's effect. The healer
+        marks an undelivered step unknown and freezes the patient."""
         refs = [r.undo_ref for r in results if r.outcome == pb.OUTCOME_APPLIED and r.undo_ref]
         overran = [r.undo_ref for r in results if r.outcome == pb.OUTCOME_FAILED and r.undo_ref]
         if not refs and not overran:
@@ -310,8 +315,23 @@ class Executor:
                 elif ref in self._undo:
                     refs.append(ref)  # it completed meanwhile
             refs.sort(key=lambda ref: self._undo[ref].seq if ref in self._undo else 0, reverse=True)
+            ours = {self._undo[ref].seq for ref in refs if ref in self._undo}
             for ref in refs:
+                if (kept := self._undo.get(ref)) is not None and self._newer_apply(kept.seq, ours):
+                    log.warning(
+                        "heals: undo_ref %s not rolled back here: a newer step has applied since",
+                        ref,
+                    )
+                    continue
                 self._roll_back_here(ref)
+
+    def _newer_apply(self, seq: int, ours: set[int]) -> bool:
+        """Whether a step applied after the one with seq, other than those in
+        ours (the batch being rolled back): undoing it now would restore the
+        state from before it over that newer step's effect, which the healer
+        holds as applied. Every apply takes the next seq, so one whose undo
+        is no longer kept counts too. Under the lock."""
+        return self._seq - seq > sum(1 for s in ours if s > seq)
 
     def _roll_back_here(self, ref: str) -> None:
         """The local rollback of an undelivered step. Under the lock."""
