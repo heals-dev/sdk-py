@@ -13,6 +13,12 @@ other certificate from the same CA can pose as the healer. The standard
 ``ssl`` module has no verify callback, so the context's ``sslobject_class``
 checks the peer's URI SANs as soon as the handshake completes, before
 anything is sent.
+
+With a CRL file (``crl_file``), the same check also refuses a healer
+certificate its issuer has revoked. The file is read again at every
+handshake, so replacing it takes effect at the next connection. It fails
+closed: a CRL that can't be read, isn't signed by the certificate's issuer,
+or is past its next update refuses the healer.
 """
 
 from __future__ import annotations
@@ -22,8 +28,11 @@ import socket
 import ssl
 import sys
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+from cryptography import x509
 
 from ._types import HealsError
 
@@ -45,9 +54,11 @@ def client_context(
     key_file: str | Path,
     ca_file: str | Path,
     healer_id: str = HEALER_ID,
+    crl_file: str | Path | None = None,
 ) -> ssl.SSLContext:
     """Mutual TLS 1.3 to the healer, pinned to ca_file and healer_id,
-    ML-KEM-1024 only."""
+    ML-KEM-1024 only; with crl_file, a revoked healer certificate is
+    refused (see the module notes)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
@@ -57,7 +68,7 @@ def client_context(
     ctx.load_verify_locations(cafile=str(ca_file))
     ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
     ctx.set_alpn_protocols(["h2"])
-    ctx.sslobject_class = healer_object(healer_id)
+    ctx.sslobject_class = healer_object(healer_id, crl_file)
     return ctx
 
 
@@ -69,9 +80,10 @@ def uris(peercert: Mapping[str, Any] | None) -> list[str]:
     return [str(v) for k, v in names if k == "URI"]
 
 
-def healer_object(expected: str) -> type[ssl.SSLObject]:
+def healer_object(expected: str, crl_file: str | Path | None = None) -> type[ssl.SSLObject]:
     """An SSLObject class that fails the handshake unless the server's
-    certificate names expected as a URI SAN."""
+    certificate names expected as a URI SAN and, with crl_file, isn't
+    revoked."""
 
     class HealerObject(ssl.SSLObject):
         def do_handshake(self) -> None:
@@ -79,8 +91,56 @@ def healer_object(expected: str) -> type[ssl.SSLObject]:
             if expected not in uris(self.getpeercert()):
                 msg = f"heals: the server certificate does not name {expected}"
                 raise ssl.SSLCertVerificationError(msg)
+            if crl_file is not None:
+                chain = [_der(c) for c in self.get_verified_chain()]
+                if why := revoked(crl_file, chain):
+                    msg = f"heals: the server certificate: {why}"
+                    raise ssl.SSLCertVerificationError(msg)
 
     return HealerObject
+
+
+def _der(cert: Any) -> bytes:
+    """A certificate of get_verified_chain as DER (an _ssl.Certificate, or
+    bytes already)."""
+    if isinstance(cert, bytes):
+        return cert
+    return ssl.PEM_cert_to_DER_cert(cert.public_bytes())
+
+
+def revoked(crl_file: str | Path, chain: list[bytes]) -> str | None:
+    """Why the leaf of chain (DER, leaf first, as verified) can't be taken
+    under the CRL in crl_file (PEM or DER), or None when it can: the CRL must
+    be readable, issued and signed by the leaf's issuer, not past its next
+    update, and must not list the leaf."""
+    try:
+        data = Path(crl_file).read_bytes()
+        crl = (
+            x509.load_pem_x509_crl(data)
+            if data.lstrip().startswith(b"-----")
+            else x509.load_der_x509_crl(data)
+        )
+        certs = [x509.load_der_x509_certificate(c) for c in chain]
+    except (OSError, ValueError) as err:
+        return f"CRL {crl_file} can't be read: {err}"
+    if not certs:
+        return "no verified chain"
+    leaf = certs[0]
+    issuer = certs[1] if len(certs) > 1 else leaf
+    if crl.issuer != issuer.subject:
+        return f"CRL {crl_file} is not from the certificate's issuer"
+    try:
+        signed = crl.is_signature_valid(cast("Any", issuer.public_key()))
+    except TypeError, ValueError:
+        signed = False
+    if not signed:
+        return f"CRL {crl_file} is not signed by the certificate's issuer"
+    next_update = crl.next_update_utc
+    if next_update is not None and next_update < datetime.now(UTC):
+        return f"CRL {crl_file} is past its next update"
+    if crl.get_revoked_certificate_by_serial_number(leaf.serial_number) is not None:
+        return "revoked"
+    return None
 
 
 def restrict(ctx: ssl.SSLContext) -> None:

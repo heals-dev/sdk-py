@@ -76,6 +76,7 @@ class Pki:
     def __init__(self, root: Path, healer_uris: tuple[str, ...] = (_tls.HEALER_ID,)) -> None:
         self.root = root
         ca_key = ec.generate_private_key(ec.SECP384R1())
+        self.ca_key = ca_key
         ca = _cert("heals test CA", ca_key, "heals test CA", ca_key, ca=True)
         self.ca = self._write("ca.crt", ca)
         sans: list[x509.GeneralName] = [
@@ -117,8 +118,39 @@ class Pki:
         ctx.set_alpn_protocols(["h2"])
         return ctx
 
-    def client(self, healer_id: str = _tls.HEALER_ID) -> ssl.SSLContext:
-        return heals.client_tls(self.client_cert, self.client_key, self.ca, healer_id)
+    def client(self, healer_id: str = _tls.HEALER_ID, crl: Path | None = None) -> ssl.SSLContext:
+        return heals.client_tls(self.client_cert, self.client_key, self.ca, healer_id, crl)
+
+    def crl(
+        self,
+        *,
+        revoke_healer: bool = False,
+        next_update: timedelta = timedelta(hours=1),
+        key: ec.EllipticCurvePrivateKey | None = None,
+        der: bool = False,
+    ) -> Path:
+        """Writes a CRL from the CA (or signed by another key) to crl.pem."""
+        now = datetime.now(UTC)
+        builder = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(_name("heals test CA"))
+            .last_update(now - timedelta(minutes=2))
+            .next_update(now + next_update)
+        )
+        if revoke_healer:
+            serial = x509.load_pem_x509_certificate(self.server_cert.read_bytes()).serial_number
+            builder = builder.add_revoked_certificate(
+                x509.RevokedCertificateBuilder()
+                .serial_number(serial)
+                .revocation_date(now - timedelta(minutes=1))
+                .build()
+            )
+        crl = builder.sign(key or self.ca_key, hashes.SHA384())
+        path = self.root / "crl.pem"
+        path.write_bytes(
+            crl.public_bytes(serialization.Encoding.DER if der else serialization.Encoding.PEM)
+        )
+        return path
 
 
 @pytest.fixture
@@ -275,3 +307,63 @@ def test_uris_reads_only_uri_names() -> None:
     assert _tls.uris(cert) == ["spiffe://x/healer"]
     assert _tls.uris(None) == []
     assert _tls.uris({"subjectAltName": "bad"}) == []
+
+
+def test_a_healer_certificate_the_crl_revokes_is_refused(pki: Pki, serve) -> None:
+    """The audit's primitive (sdk-rs F-4c86611e54, the same here): no
+    revocation check at all. With a CRL file, a revoked healer certificate
+    is refused; the file is read at every handshake."""
+    s = serve("ack", tls=pki.server("MLKEM1024"))
+    crl = pki.crl()
+    ctx = pki.client(crl=crl)
+    assert _handshake(s.port, ctx) == "MLKEM1024"
+    pki.crl(revoke_healer=True)  # replaced: the next handshake reads it
+    with pytest.raises(ssl.SSLCertVerificationError, match="revoked"):
+        _handshake(s.port, ctx)
+    pki.crl(revoke_healer=True, der=True)
+    with pytest.raises(ssl.SSLCertVerificationError, match="revoked"):
+        _handshake(s.port, ctx)
+
+
+@pytest.mark.parametrize(
+    ("crl", "why"),
+    [
+        ({"next_update": -timedelta(minutes=1)}, "past its next update"),
+        ({"key": ec.generate_private_key(ec.SECP384R1())}, "not signed by"),
+    ],
+)
+def test_a_crl_that_cant_be_trusted_refuses_the_healer(pki: Pki, serve, crl, why) -> None:
+    s = serve("ack", tls=pki.server("MLKEM1024"))
+    with pytest.raises(ssl.SSLCertVerificationError, match=why):
+        _handshake(s.port, pki.client(crl=pki.crl(**crl)))
+
+
+def test_a_crl_that_cant_be_read_refuses_the_healer(pki: Pki, serve, tmp_path: Path) -> None:
+    s = serve("ack", tls=pki.server("MLKEM1024"))
+    with pytest.raises(ssl.SSLCertVerificationError, match="can't be read"):
+        _handshake(s.port, pki.client(crl=tmp_path / "missing.pem"))
+    (tmp_path / "junk.pem").write_bytes(b"not a CRL")
+    with pytest.raises(ssl.SSLCertVerificationError, match="can't be read"):
+        _handshake(s.port, pki.client(crl=tmp_path / "junk.pem"))
+
+
+def test_revoked_checks_the_issuer_name_and_needs_a_chain(pki: Pki, tmp_path: Path) -> None:
+    (tmp_path / "other").mkdir()
+    other = Pki(tmp_path / "other")
+    leaf = x509.load_pem_x509_certificate(pki.server_cert.read_bytes())
+    ca = x509.load_pem_x509_certificate(other.ca.read_bytes())
+    der = serialization.Encoding.DER
+    # A CRL from another CA with the same name is caught by its signature;
+    # one naming another issuer, by its name.
+    crl = x509.CertificateRevocationListBuilder().issuer_name(_name("another CA"))
+    now = datetime.now(UTC)
+    path = tmp_path / "named.der"
+    path.write_bytes(
+        crl.last_update(now)
+        .next_update(now + timedelta(hours=1))
+        .sign(pki.ca_key, hashes.SHA384())
+        .public_bytes(der)
+    )
+    assert "not from" in str(_tls.revoked(path, [leaf.public_bytes(der), ca.public_bytes(der)]))
+    assert _tls.revoked(pki.crl(), []) == "no verified chain"
+    assert _tls._der(b"x") == b"x"

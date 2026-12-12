@@ -62,6 +62,11 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   match the host name, and carry the URI SAN `spiffe://heals.dev/healer`
   (`client_tls(..., healer_id=...)` names another), so no other certificate
   from the same CA can pose as the healer. Nothing is sent before that check.
+  With `client_tls(..., crl_file=...)` a healer certificate its CA has
+  revoked is refused too. The CRL (PEM or DER) is read at every handshake,
+  so replacing the file takes effect at the next connection. A CRL that
+  can't be read, isn't signed by the certificate's issuer, or is past its
+  next update refuses the healer: it fails closed.
 - **Plaintext only on loopback.** Without `credentials` the healer must be a
   `127.0.0.0/8` or `::1` address, or a name whose every address is one of
   those (the probe then dials that address); anything else is refused when

@@ -337,6 +337,7 @@ def client_tls(
     key_file: str | Path,
     ca_file: str | Path,
     healer_id: str = _tls.HEALER_ID,
+    crl_file: str | Path | None = None,
 ) -> ssl.SSLContext:
     """Mutual TLS to the healer: this probe's certificate and key, and the CA
     that pins the healer. The healer's certificate must also match the host
@@ -345,7 +346,7 @@ def client_tls(
     ML-KEM-1024 hybrid, then pure ML-KEM-1024): CNSA 2.0. Raises HealsError
     when this Python can't offer that (it needs Python 3.15+ with OpenSSL
     3.5+); it never falls back to P-384."""
-    return _tls.client_context(cert_file, key_file, ca_file, healer_id)
+    return _tls.client_context(cert_file, key_file, ca_file, healer_id, crl_file)
 
 
 def _text(value: str, limit: int) -> str:
