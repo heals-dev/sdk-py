@@ -1120,6 +1120,21 @@ def test_label_reads_what_a_parse_reads_and_nothing_from_a_malformed_payload(sig
         assert heals_treat.label(bad) == ("", 0), bad
 
 
+def test_label_reads_at_most_32_fields(signer, monkeypatch) -> None:
+    """A 64 KiB payload of two-byte fields is not walked field by field:
+    label stops after MAX_LABEL_FIELDS, with the ids read by then."""
+    assert heals_treat.MAX_LABEL_FIELDS == 32
+    head = pb.TreatmentStep(treatment_id="t-1", step_index=4).SerializeToString()
+    filler = b"\x18\x01" * (32 << 10)  # field 3 as a varint, over and over
+    reads: list[int] = []
+    real = heals_treat._varint
+    monkeypatch.setattr(heals_treat, "_varint", lambda d, i: reads.append(1) or real(d, i))
+    assert heals_treat.label(head + filler) == ("t-1", 4)
+    assert len(reads) <= 2 * heals_treat.MAX_LABEL_FIELDS
+    # Past the bound a later field 1 is not read.
+    assert heals_treat.label(filler[:64] + head) == ("", 0)
+
+
 def test_a_healer_flooding_the_link_ends_the_session() -> None:
     """More than MAX_HEALER_MESSAGES_PER_MINUTE messages in a minute end the
     session; the same number spread over minutes doesn't."""

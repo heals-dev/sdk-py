@@ -609,16 +609,25 @@ def rejected(
     )
 
 
+#: The most fields label reads. A TreatmentStep has about a dozen, its ids
+#: first; a payload of thousands of tiny fields can't make a refusal walk
+#: them all in Python.
+MAX_LABEL_FIELDS = 32
+
+
 def label(payload: bytes) -> tuple[str, int]:
     """The treatment_id (field 1) and step_index (field 2) of an unverified
     TreatmentStep payload, read off the wire: every other field is skipped
     by its wire type, never decoded, so a peer without the signing key can't
     make a refusal cost a parse of its params. ("", 0) when the payload is
-    not well formed."""
+    not well formed; only the first MAX_LABEL_FIELDS fields are read, and
+    past them the label is what those gave."""
     treatment_id, step_index = b"", 0
     i, n = 0, len(payload)
     try:
-        while i < n:
+        for _ in range(MAX_LABEL_FIELDS):
+            if i >= n:
+                break
             tag, i = _varint(payload, i)
             field, wire = tag >> 3, tag & 7
             if wire == 0:

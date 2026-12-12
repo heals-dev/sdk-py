@@ -87,7 +87,8 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   messages and 20 000 HTTP/2 frames a minute, counted across reconnects
   (past that the session ends and the probe reconnects after the longest
   backoff), a step refused before its signature is
-  checked is named by reading only its ids off the wire, never its params,
+  checked is named by reading only its ids off the wire (at most its
+  first 32 fields), never its params,
   and one
   that can't be sent to the healer within 30 s (a healer that stops reading)
   ends the session, so the probe reconnects. Text from the healer (a refusal,
