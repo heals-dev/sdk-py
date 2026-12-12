@@ -129,6 +129,11 @@ class Executor:
         self._allowed = allowed
         self._now = now
         self._lock = threading.Lock()
+        # The latest time a step was handled at. The time handle goes by never
+        # moves back past it: a nonce is forgotten once that time is past its
+        # expiry, so a wall clock stepped back (NTP, a VM resume) must not
+        # make its step fresh again.
+        self._latest: datetime | None = None
         self._nonces: dict[bytes, datetime] = {}
         # Steps issued before the store started are refused, so a restart (an
         # empty store) can't readmit a step that already ran.
@@ -174,6 +179,9 @@ class Executor:
             if not live():
                 return self._refuse(envelope, None, adm.Reason.REPLAY, "its session ended")
             now = self._now()
+            if self._latest is not None and now < self._latest:
+                now = self._latest
+            self._latest = now
             self._prune(now)
             # A flood of bad signatures is refused without checking each one.
             if len(self._bad) >= MAX_BAD_SIGNATURES:

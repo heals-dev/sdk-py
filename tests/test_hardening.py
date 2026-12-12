@@ -532,6 +532,25 @@ def test_after_max_bad_signatures_steps_are_refused_unchecked(signer, monkeypatc
     ).outcome == (pb.OUTCOME_APPLIED)
 
 
+def test_a_clock_stepped_back_does_not_readmit_a_forgotten_nonce(signer) -> None:
+    """A wall clock stepped back past the time a nonce was forgotten at doesn't
+    make its step fresh again: the executor's time never moves back."""
+    start = datetime.now(UTC)
+    now = [start]
+    state, bump = counter()
+    ex = executor(signer, {"bump": bump}, now=lambda: now[0])
+    env = signer.sign(issued=start, expires=start + timedelta(seconds=60))
+    assert ex.handle(env, "s-1").outcome == pb.OUTCOME_APPLIED
+    # Later, past the step's expiry, any step makes the executor forget its
+    # nonce; then the clock steps back.
+    now[0] = start + timedelta(minutes=10)
+    ex.handle(pb.SignedEnvelope(key_id="nobody"), "s-1")
+    assert not ex._nonces
+    now[0] = start
+    assert ex.handle(env, "s-1").reject_reason == pb.REJECT_REASON_EXPIRED
+    assert state[0] == 1
+
+
 def test_a_rollback_refused_for_overrunning_remedies_keeps_its_undo(signer) -> None:
     state, bump = counter()
     release = threading.Event()
