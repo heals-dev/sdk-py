@@ -667,6 +667,59 @@ def test_the_queue_to_the_healer_holds_signal_batches_encoded() -> None:
     assert out.get_nowait().WhichOneof("body") == "heartbeat"
 
 
+def test_a_step_running_when_its_session_ends_is_handed_on_with_the_queued_ones() -> None:
+    """The session ends with result a queued and step b still running: once b
+    finishes, both are handed on in one call, so they are rolled back newest
+    first."""
+    applied = [pb.TreatmentResult(treatment_id=t, outcome=pb.OUTCOME_APPLIED) for t in "ab"]
+    left = _link._Leftover()
+    left.start()  # b runs
+    assert left.close([applied[0]]) == []
+    assert left.finish(applied[1]) == applied
+    # With nothing running, the session's end hands on at once.
+    left = _link._Leftover()
+    assert left.close([applied[0]]) == [applied[0]]
+    left.start()  # a step that ran past the end: handed on by itself
+    assert left.finish(applied[1]) == [applied[1]]
+
+
+def test_a_link_hands_on_a_running_step_with_the_queued_results_in_one_call() -> None:
+    """Through the link's treatment path: a's result is queued, b still runs
+    when the session ends, and both reach undelivered together once b ends."""
+    calls: list[list[str]] = []
+    handed = threading.Event()
+    release_b = threading.Event()
+
+    def undelivered(results: list[pb.TreatmentResult]) -> None:
+        calls.append([r.treatment_id for r in results])
+        handed.set()
+
+    def treat(env: pb.SignedEnvelope, _session: str, _live: Any) -> pb.TreatmentResult:
+        if env.key_id == "b":
+            release_b.wait(10)
+        return pb.TreatmentResult(treatment_id=env.key_id, outcome=pb.OUTCOME_APPLIED)
+
+    link = link_for(treat=treat, undelivered=undelivered)
+
+    async def run() -> None:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+        treatments: set[asyncio.Task[Any]] = set()
+        left = _link._Leftover()
+        link._live.add("s")
+        link._start_treatment(pb.SignedEnvelope(key_id="a"), "s", out, treatments, left)
+        queued = await out.get()  # a's result
+        link._admit_in_flight()
+        link._start_treatment(pb.SignedEnvelope(key_id="b"), "s", out, treatments, left)
+        link._live.discard("s")  # the session ends while b runs
+        assert left.close([queued.treatment_result]) == []
+        release_b.set()
+        await asyncio.to_thread(handed.wait, 10)
+
+    link._admit_in_flight()
+    asyncio.run(run())
+    assert calls == [["a", "b"]]
+
+
 def test_undelivered_steps_are_rolled_back_newest_first(signer) -> None:
     """Two applies of the same state, both undelivered: each undo restores
     what its apply found, so only newest-first ends in the original state,

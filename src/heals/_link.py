@@ -163,6 +163,48 @@ class _Outbound(asyncio.Queue[pb.ProbeMessage]):
         return not self._first and not self._queue
 
 
+class _Leftover:
+    """One session's results that never went out. Once the session has
+    ended, what is left is handed on by the last of its treatments to finish
+    (or by the session's end when none runs), all together: so a step still
+    running when the session ended is rolled back with the results queued
+    before it, newest first, not after them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = 0
+        self._closed = False
+        self._results: list[pb.TreatmentResult] = []
+
+    def start(self) -> None:
+        """A treatment of the session starts; finish ends it."""
+        with self._lock:
+            self._running += 1
+
+    def finish(self, lost: pb.TreatmentResult | None) -> list[pb.TreatmentResult]:
+        """A treatment ends, with its result if it didn't go out: what is left
+        over, if the session has ended and this was the last treatment."""
+        with self._lock:
+            self._running -= 1
+            if lost is not None:
+                self._results.append(lost)
+            return self._take()
+
+    def close(self, lost: list[pb.TreatmentResult]) -> list[pb.TreatmentResult]:
+        """The session ends with lost queued: what is left over, unless a
+        treatment is still running (then the last to finish takes it)."""
+        with self._lock:
+            self._closed = True
+            self._results.extend(lost)
+            return self._take()
+
+    def _take(self) -> list[pb.TreatmentResult]:
+        if not self._closed or self._running > 0:
+            return []
+        results, self._results = self._results, []
+        return results
+
+
 class _Unconfirmed:
     """One session's treatment results that went out but may not have been
     read. The healer reads the stream in order and answers every heartbeat,
@@ -385,6 +427,7 @@ class Link:
         """Until the stream ends: one sender, one reader, one clock."""
         treatments: set[asyncio.Task[Any]] = set()
         unconfirmed = _Unconfirmed()
+        leftover = _Leftover()
         with self._lock:
             self._live.add(welcome.session_id)
         tasks = [
@@ -397,6 +440,7 @@ class Link:
                     welcome.session_id,
                     unconfirmed=unconfirmed,
                     idle=IDLE_HEARTBEATS * float(max(welcome.heartbeat_seconds, 1)),
+                    leftover=leftover,
                 )
             ),
             asyncio.create_task(self._tick(welcome, out)),
@@ -424,14 +468,15 @@ class Link:
                     r.undo_ref,
                 )
             # Results queued but never sent can't reach the healer now: all
-            # handed on in one call, so they are rolled back newest first.
+            # handed on in one call, with those of treatments still running
+            # (by the last to finish), so they are rolled back newest first.
             lost = []
             while not out.empty():
                 msg = out.get_nowait()
                 if msg.WhichOneof("body") == "treatment_result":
                     lost.append(msg.treatment_result)
-            if lost:
-                self._lost_soon(lost)
+            if left := leftover.close(lost):
+                self._lost_soon(left)
 
     async def _send(
         self,
@@ -468,6 +513,7 @@ class Link:
         *,
         unconfirmed: _Unconfirmed | None = None,
         idle: float | None = None,
+        leftover: _Leftover | None = None,
     ) -> None:
         """Reads until the stream ends; a healer silent for idle seconds (no
         message of any kind) ends the session, so a dead peer is noticed."""
@@ -501,7 +547,7 @@ class Link:
                     await out.put(pb.ProbeMessage(treatment_result=busy))
                     continue
                 try:
-                    self._start_treatment(envelope, session, out, treatments)
+                    self._start_treatment(envelope, session, out, treatments, leftover)
                 except Exception as err:  # noqa: BLE001 - at the thread limit: nothing ran
                     self._release()
                     log.warning("heals: treatment refused: %s", quoted(err))
@@ -544,13 +590,20 @@ class Link:
         session: str,
         out: asyncio.Queue[pb.ProbeMessage],
         treatments: set[asyncio.Task[Any]],
+        leftover: _Leftover | None = None,
     ) -> None:
         """Starts one treatment, which arrived on `session` (Welcome's), in a
         thread of its own. The thread holds the in-flight slot until the
         result is in the outbound queue, or handed on as undelivered: a
         cancelled session can't leak it, and results waiting to go out stay
-        bounded. Raises when the thread can't be started."""
+        bounded. A result that didn't go out is handed on with the rest the
+        session left over (see _Leftover). Raises when the thread can't be
+        started."""
         loop = asyncio.get_running_loop()
+        left_over = leftover
+        if left_over is None:  # on its own: its result is handed on alone
+            left_over = _Leftover()
+            left_over.close([])
 
         def work() -> None:
             try:
@@ -559,12 +612,18 @@ class Link:
                 except Exception as err:  # noqa: BLE001 - reported, never raised
                     log.warning("heals: treatment failed: %s", quoted(err))
                     result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
-                if not self._hand_over(loop, self._deliver(result, session, out, treatments)):
-                    self._lost([result])
+                delivered = self._hand_over(loop, self._deliver(result, session, out, treatments))
+                if left := left_over.finish(None if delivered else result):
+                    self._lost(left)
             finally:
                 self._release()
 
-        threading.Thread(target=work, daemon=True, name="heals-treatment").start()
+        left_over.start()
+        try:
+            threading.Thread(target=work, daemon=True, name="heals-treatment").start()
+        except BaseException:
+            left_over.finish(None)
+            raise
 
     async def _deliver(
         self,
