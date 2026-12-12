@@ -87,7 +87,10 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   message makes the probe decode small), the healer may send at most 1000
   messages and 20 000 HTTP/2 frames a minute, counted across reconnects
   (past that the session ends and the probe reconnects after the longest
-  backoff), a step refused before its signature is
+  backoff; frames are counted before they are parsed), at most 16 SETTINGS
+  frames of at most 16 settings each on one connection (h2 keeps every
+  setting id, so more would make each later frame cost more; past that the
+  connection is dropped unparsed), a step refused before its signature is
   checked is named by reading only its ids off the wire (at most its
   first 32 fields), never its params,
   and one
@@ -125,7 +128,8 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   as gone: the session ends and the link reconnects, instead of reporting
   ready while nothing arrives. The interval is the healer's, but at most
   60 s, so it can't switch that check off; and a session's connection is
-  dropped, not closed, when it ends, so nothing waits in memory for a
+  dropped, not closed, when it ends, also one the HTTP/2 library already
+  closed (on GOAWAY, or a protocol error), so nothing waits in memory for a
   healer that stopped reading. Treatment results go out
   before signals, and one flush sends at most the signals buffered when it
   started, so a flood of signals can't hold back results and heartbeats. A

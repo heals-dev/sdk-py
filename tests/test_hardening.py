@@ -1453,11 +1453,10 @@ def test_a_session_drops_its_connection_instead_of_closing_it(monkeypatch) -> No
     link = link_for()
     calls: list[str] = []
     transport = types.SimpleNamespace(abort=lambda: calls.append("abort"))
-    protocol = types.SimpleNamespace(connection=types.SimpleNamespace(_transport=transport))
-    channel = types.SimpleNamespace(_protocol=protocol, close=lambda: calls.append("close"))
 
     class Open:
         async def __aenter__(self) -> object:
+            link._transports.append(transport)  # type: ignore[arg-type]
             raise ConnectionError("gone")
 
         async def __aexit__(self, *_: object) -> None:
@@ -1467,12 +1466,143 @@ def test_a_session_drops_its_connection_instead_of_closing_it(monkeypatch) -> No
         def __init__(self, _channel: object) -> None:
             self.Connect = types.SimpleNamespace(open=Open)
 
+    channel = types.SimpleNamespace(close=lambda: calls.append("close"))
     monkeypatch.setattr(_link, "ProbeLinkStub", Stub)
     monkeypatch.setattr(link, "_channel", lambda: channel)
     assert asyncio.run(link._run_session()) == "failed"
     assert calls == ["abort", "close"]
-    # A channel that never connected has nothing to drop.
-    _link._abort(types.SimpleNamespace(_protocol=None))  # type: ignore[arg-type]
+
+
+class _HeldTransport(asyncio.Transport):
+    """A transport whose peer stopped reading: what is written stays."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.held = b""
+        self.closed = False
+        self.aborted = False
+
+    def get_extra_info(self, _name: str, default: object = None) -> object:
+        return default
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        self.held += bytes(data)
+
+    def is_closing(self) -> bool:
+        return self.closed or self.aborted
+
+    def close(self) -> None:
+        self.closed = True  # a close keeps self.held until it is written
+
+    def abort(self) -> None:
+        self.aborted, self.held = True, b""
+
+
+@pytest.mark.parametrize("ending", ["goaway", "protocol_error"])
+def test_a_connection_grpclib_closed_is_still_dropped(monkeypatch, ending: str) -> None:
+    """On GOAWAY, or a frame it can't take, grpclib closes the transport and
+    forgets it; the session still aborts it at its end, so what the close
+    would wait to write to a healer that stopped reading isn't kept."""
+    link = link_for()
+    transport = _HeldTransport()
+    settings = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+    ping = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00" + b"\x00" * 8
+    goaway = b"\x00\x00\x08\x07\x00\x00\x00\x00\x00" + b"\x00" * 8
+    # A DATA frame on stream 0 is a connection error.
+    bad = b"\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"\x00"
+    channels: list[Any] = []
+
+    class Open:
+        async def __aenter__(self) -> object:
+            channel = channels[0]
+            protocol = channel._protocol_factory()
+            protocol.connection_made(transport)
+            protocol.data_received(settings + ping * 10)
+            assert transport.held  # the answers wait to be written
+            protocol.data_received(goaway if ending == "goaway" else bad)
+            assert transport.closed
+            assert getattr(protocol.connection, "_transport", None) is None
+            raise ConnectionError("gone")
+
+        async def __aexit__(self, *_: object) -> None:
+            pass
+
+    class Stub:
+        def __init__(self, channel: object) -> None:
+            channels.append(channel)
+            self.Connect = types.SimpleNamespace(open=Open)
+
+    monkeypatch.setattr(_link, "ProbeLinkStub", Stub)
+    assert asyncio.run(link._run_session()) == "failed"
+    assert transport.aborted
+    assert transport.held == b""
+
+
+def _settings(ids: range) -> bytes:
+    payload = b"".join(i.to_bytes(2, "big") + (1).to_bytes(4, "big") for i in ids)
+    return len(payload).to_bytes(3, "big") + b"\x04\x00\x00\x00\x00\x00" + payload
+
+
+def _settings_connection(link: Link) -> tuple[Any, list[bytes], list[bool]]:
+    fed: list[bytes] = []
+    aborted: list[bool] = []
+    h2conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+    h2conn.initiate_connection()
+
+    def feed(data: bytes) -> list[Any]:
+        fed.append(data)
+        return h2conn.receive_data(data)
+
+    connection = types.SimpleNamespace(
+        feed=feed, _transport=types.SimpleNamespace(abort=lambda: aborted.append(True))
+    )
+    _link.bound_frames(connection, link._frames_allowed)  # type: ignore[arg-type]
+    return connection, fed, aborted
+
+
+def test_settings_frames_of_many_ids_drop_the_connection_unparsed() -> None:
+    """h2 keeps every setting id it is sent, unknown ones too, and walks
+    them all on each later SETTINGS frame: one with more settings than a
+    healer sends drops the connection before h2 parses (and keeps) it."""
+    link = link_for(clock=lambda: 0.0)
+    connection, fed, aborted = _settings_connection(link)
+    most = _link.MAX_HEALER_SETTINGS_PER_FRAME
+    assert connection.feed(_settings(range(0x100, 0x100 + most)))
+    assert not aborted
+    many = _settings(range(0x200, 0x200 + most + 1))
+    assert connection.feed(many[:20]) == []  # dropped on the header alone
+    assert aborted
+    assert len(fed) == 1
+
+
+def test_more_settings_frames_than_a_healer_sends_drop_the_connection() -> None:
+    """A healer sends a SETTINGS frame at the start and seldom another: past
+    MAX_HEALER_SETTINGS_FRAMES on one connection (ACKs aside) it is dropped
+    before h2 parses the frame, so few ids each can't add up either."""
+    link = link_for(clock=lambda: 0.0)
+    connection, fed, aborted = _settings_connection(link)
+    ack = b"\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+    connection.feed(ack)  # the ack of the probe's own SETTINGS
+    for i in range(_link.MAX_HEALER_SETTINGS_FRAMES):
+        assert connection.feed(_settings(range(0x100 + i, 0x101 + i)))
+    assert not aborted
+    assert connection.feed(_settings(range(0x300, 0x301))) == []
+    assert aborted
+    assert len(fed) == 1 + _link.MAX_HEALER_SETTINGS_FRAMES
+
+
+def test_the_read_that_spends_the_frame_budget_is_not_parsed(monkeypatch) -> None:
+    """Frames are counted from their headers before h2 parses them: the
+    read that goes past the budget is dropped whole, not parsed first."""
+    monkeypatch.setattr(_link, "MAX_HEALER_FRAMES_PER_MINUTE", 10)
+    link = link_for(clock=lambda: 0.0)
+    connection, fed, aborted = _settings_connection(link)
+    ping = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00" + b"\x00" * 8
+    assert connection.feed(ping * 10)
+    assert connection.feed(ping * 5) == []
+    assert aborted
+    assert link._frames_flooded
+    assert len(fed) == 1
 
 
 def test_a_session_ends_at_its_maximum_age_and_counts_as_stable(serve, caplog) -> None:

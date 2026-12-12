@@ -82,7 +82,7 @@ import time
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from google.protobuf.timestamp_pb2 import Timestamp
 from grpclib.client import Channel, Stream
@@ -141,6 +141,15 @@ MAX_HEALER_MESSAGES_PER_MINUTE = 1000
 #: many, each parsed here in Python: past this the connection is dropped as
 #: a flood.
 MAX_HEALER_FRAMES_PER_MINUTE = 20_000
+#: The most SETTINGS frames (ACKs aside) the healer may send on one
+#: connection, and the most settings one may carry. A healer sends one at
+#: the start and seldom another; h2 keeps every setting id it is sent, also
+#: unknown ones, for the life of the connection and walks them all on each
+#: later SETTINGS frame, so without these few frames of many ids would make
+#: each frame of the budget above cost a walk over thousands. Past either the
+#: connection is dropped before h2 parses the frame.
+MAX_HEALER_SETTINGS_FRAMES = 16
+MAX_HEALER_SETTINGS_PER_FRAME = 16
 #: The longest a session lasts, in seconds, less up to 10% of random jitter
 #: per session. The healer's certificate is checked (chain, expiry, and the
 #: CRL when one is given) only at the handshake: ending each session after
@@ -374,6 +383,8 @@ class Link:
         self._heard = 0
         self._frames = 0
         self._frames_flooded = False
+        # The transports of this session's channel (see _channel, _abort).
+        self._transports: list[asyncio.Transport] = []
 
     def enqueue(self, signal: pb.Signal) -> None:
         """Buffers a signal; when the buffer is full, the oldest signal of the
@@ -488,6 +499,9 @@ class Link:
             made = protocol.connection_made
 
             def connection_made(transport: asyncio.BaseTransport) -> None:
+                # Kept here for _abort: grpclib forgets the transport when it
+                # closes it (on GOAWAY, or a protocol error).
+                self._transports.append(cast(asyncio.Transport, transport))
                 made(transport)
                 bound_frames(protocol.connection, self._frames_allowed)
 
@@ -503,6 +517,7 @@ class Link:
         or 'failed'."""
         self._set_status("connecting", "")
         self._frames_flooded = False
+        self._transports = []
         channel = self._channel()
         reached = "failed"
         welcomed = 0.0
@@ -557,8 +572,10 @@ class Link:
         finally:
             # Dropped, not closed: a close waits to write what the transport
             # still holds (say, answers to PINGs of a healer that stopped
-            # reading), and keeps it in memory meanwhile.
-            _abort(channel)
+            # reading), and keeps it in memory meanwhile. Also one grpclib
+            # already closed (on GOAWAY, or a protocol error): that close
+            # waits the same way.
+            _abort(self._transports)
             channel.close()
         # Stable once up max_backoff: a healer that ends sessions sooner can't
         # make the probe reconnect more often than the longest backoff would.
@@ -1208,11 +1225,14 @@ def bound_receive(call: _Call, limit: int) -> None:
 class _FrameCounter:
     """Counts the HTTP/2 frames in a byte stream read in pieces: each has a
     9-byte header whose first 3 bytes are the length of the payload that
-    follows."""
+    follows, then its type and flags. Also notes, from their headers, the
+    SETTINGS frames (ACKs aside) and the most settings one carried."""
 
     def __init__(self) -> None:
         self._head = b""  # a header's bytes read so far
         self._skip = 0  # payload bytes of the last frame still to come
+        self.settings = 0  # SETTINGS frames, ACKs aside
+        self.most_settings = 0  # the most settings (6 bytes each) one carried
 
     def count(self, data: bytes) -> int:
         """How many frames start in data."""
@@ -1227,7 +1247,11 @@ class _FrameCounter:
             i += need
             if len(self._head) < 9:
                 return n
-            self._skip, self._head = int.from_bytes(self._head[:3], "big"), b""
+            self._skip = int.from_bytes(self._head[:3], "big")
+            if self._head[3] == 0x4 and not self._head[4] & 0x1:  # SETTINGS, not ACK
+                self.settings += 1
+                self.most_settings = max(self.most_settings, -(-self._skip // 6))
+            self._head = b""
             n += 1
 
 
@@ -1235,7 +1259,10 @@ def bound_frames(connection: Connection, allowed: Callable[[int], bool]) -> None
     """Counts the HTTP/2 frames the healer sends on connection: each
     read from the socket is counted, by the frame headers in it or the
     events h2 makes of it if more, and allowed is told how many; once it
-    says no, the connection is dropped before they are processed. Messages
+    says no, the connection is dropped before they are processed (as it
+    is, before h2 keeps them, on more SETTINGS frames or settings than a
+    healer sends: MAX_HEALER_SETTINGS_FRAMES, MAX_HEALER_SETTINGS_PER_FRAME,
+    counted on the connection). Messages
     are counted only once whole, so without this one message cut into
     thousands of one-byte DATA frames, or a stream of PINGs, would cost the
     service a frame parse each and count for nothing; frames are counted by
@@ -1247,8 +1274,16 @@ def bound_frames(connection: Connection, allowed: Callable[[int], bool]) -> None
 
     def counted_feed(data: bytes) -> list[Any]:
         n = frames.count(data)
+        if (
+            frames.settings > MAX_HEALER_SETTINGS_FRAMES
+            or frames.most_settings > MAX_HEALER_SETTINGS_PER_FRAME
+            or not allowed(n)
+        ):
+            connection._transport.abort()
+            return []
         events = feed(data)
-        if not allowed(max(n, len(events))):
+        # Events past the frames count too (counted once h2 made them).
+        if len(events) > n and not allowed(len(events) - n):
             connection._transport.abort()
             return []
         return events
@@ -1256,11 +1291,10 @@ def bound_frames(connection: Connection, allowed: Callable[[int], bool]) -> None
     connection.feed = counted_feed  # type: ignore[method-assign]
 
 
-def _abort(channel: Channel) -> None:
-    """Drops the channel's connection at once, unsent data and all."""
-    protocol = getattr(channel, "_protocol", None)
-    transport = getattr(getattr(protocol, "connection", None), "_transport", None)
-    if transport is not None:
+def _abort(transports: list[asyncio.Transport]) -> None:
+    """Drops the connections at once, unsent data and all, also ones already
+    closed (a close keeps what it hasn't written until it has)."""
+    for transport in transports:
         transport.abort()
 
 
