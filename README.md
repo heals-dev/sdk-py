@@ -71,8 +71,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   hour (less up to 10% jitter) and then reconnects: a revocation or an
   expiry reaches a session already open within the hour, however well its
   peer answers. The session ends at the first moment none of its steps
-  runs and none of its results waits to go out or be confirmed, and the
-  reconnect doesn't back off.
+  runs and none of its results waits to go out or be confirmed, at the
+  latest 10% of the age later whatever is in flight, and the reconnect
+  doesn't back off.
 - **Plaintext only on loopback.** Without `credentials` the healer must be a
   `127.0.0.0/8` or `::1` address, or a name whose every address is one of
   those (the probe then dials that address); anything else is refused when

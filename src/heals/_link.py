@@ -142,7 +142,9 @@ MAX_HEALER_FRAMES_PER_MINUTE = 20_000
 #: this, and reconnecting, applies a revocation or an expiry to a session
 #: that was already open, however well its peer answers. It ends at the
 #: first moment none of its steps runs and none of its results waits to go
-#: out or to be confirmed, so no treatment is cut off by it.
+#: out or to be confirmed, so no treatment is cut off by it; but at the
+#: latest a tenth of the age later whatever is in flight, so a peer can't
+#: hold it open by keeping steps running or results unconfirmed.
 MAX_SESSION_AGE = 3600.0
 #: Results sent but not yet confirmed (see _Unconfirmed) kept per session.
 MAX_UNCONFIRMED = 64
@@ -321,8 +323,11 @@ class Link:
         self.max_in_flight = max_in_flight if max_in_flight > 0 else 4
         self.max_outbound = max_outbound if max_outbound > 0 else 16
         self._clock = clock
-        #: MAX_SESSION_AGE; an attribute so tests can shorten it.
+        #: MAX_SESSION_AGE, and how long past it a session may wait for
+        #: what is in flight (a tenth of it); attributes so tests can shorten
+        #: them.
         self.max_session_age = MAX_SESSION_AGE
+        self.session_age_grace = MAX_SESSION_AGE / 10
 
         self._lock = threading.Lock()
         # Signals and pending batches are kept encoded, so what they hold is
@@ -602,11 +607,18 @@ class Link:
     ) -> None:
         """Returns, which ends the session, once it is MAX_SESSION_AGE old (less
         jitter) and none of its steps runs, none of its results is queued and
-        every result it sent is confirmed: the reconnect checks the healer's
+        every result it sent is confirmed, or at the latest session_age_grace
+        later whatever is in flight: the reconnect checks the healer's
         certificate again."""
         age = self.max_session_age * (1 - random.uniform(0, 0.1))  # noqa: S311 - jitter
         await asyncio.sleep(age)
+        give_up = time.monotonic() + self.session_age_grace
         while leftover.running() or _results_queued(out) or unconfirmed.results:
+            if time.monotonic() >= give_up:
+                log.warning(
+                    "heals: session is past its age and its grace with work in flight; ending it"
+                )
+                return
             await asyncio.sleep(min(self.flush_every, 1.0))
         log.info("heals: session is %.3gs old; reconnecting to check the healer again", age)
 

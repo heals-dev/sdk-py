@@ -1329,7 +1329,7 @@ def test_a_session_past_its_age_waits_for_its_step_and_its_confirmation() -> Non
         return pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_APPLIED, undo_ref="u9")
 
     link = link_for(treat=treat, undelivered=lost.extend)
-    link.max_session_age = 0.05
+    link.max_session_age, link.session_age_grace = 0.05, 30.0
     request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
     sent: list[str] = []
 
@@ -1360,6 +1360,42 @@ def test_a_session_past_its_age_waits_for_its_step_and_its_confirmation() -> Non
     result_at = sent.index("treatment_result")
     assert "heartbeat" in sent[result_at:]  # confirmed before the end
     assert not lost
+
+
+def test_a_step_that_never_finishes_holds_the_session_only_until_age_and_grace() -> None:
+    """A peer can't keep a session open past its age by keeping a step
+    running: it ends at the latest session_age_grace after the age."""
+    release = threading.Event()
+
+    def treat(_envelope: pb.SignedEnvelope, _session: str, _live: Any) -> pb.TreatmentResult:
+        release.wait(10)
+        return pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_REJECTED)
+
+    link = link_for(treat=treat)
+    link.max_session_age, link.session_age_grace = 0.05, 0.2
+    request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
+
+    class Call:
+        def __init__(self) -> None:
+            self.answers: asyncio.Queue[pb.HealerMessage] = asyncio.Queue()
+            self.answers.put_nowait(request)
+
+        async def recv_message(self) -> pb.HealerMessage | None:
+            return await self.answers.get()
+
+        async def send_message(self, msg: pb.ProbeMessage) -> None:
+            if msg.WhichOneof("body") == "heartbeat":
+                self.answers.put_nowait(pb.HealerMessage(heartbeat=pb.Heartbeat()))
+
+    async def run() -> None:
+        welcome = pb.Welcome(session_id="s-1", heartbeat_seconds=1)
+        async with asyncio.timeout(5):
+            await link._serve(Call(), welcome, _link._Outbound(16))  # type: ignore[arg-type]
+
+    try:
+        asyncio.run(run())  # without the bound: TimeoutError
+    finally:
+        release.set()
 
 
 def test_after_a_flood_the_link_waits_the_longest_backoff() -> None:
