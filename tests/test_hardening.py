@@ -1252,12 +1252,12 @@ def test_a_flood_of_tiny_http2_frames_drops_the_connection() -> None:
         def feed(self, data: bytes) -> list[object]:
             return [object()] * len(data)  # one event (frame) per byte
 
-    call = types.SimpleNamespace(_stream=types.SimpleNamespace(connection=Connection()))
-    _link.bound_frames(call, link._frames_allowed)  # type: ignore[arg-type]
+    connection = Connection()
+    _link.bound_frames(connection, link._frames_allowed)  # type: ignore[arg-type]
     limit = _link.MAX_HEALER_FRAMES_PER_MINUTE
-    assert len(call._stream.connection.feed(b"x" * limit)) == limit
+    assert len(connection.feed(b"x" * limit)) == limit
     assert not aborted
-    assert call._stream.connection.feed(b"x") == []
+    assert connection.feed(b"x") == []
     assert aborted
     assert link._frames_flooded
     # The frames count with the messages, across sessions, by the minute.
@@ -1281,8 +1281,7 @@ def test_frames_that_make_no_h2_event_count_towards_the_budget() -> None:
         feed=h2conn.receive_data,
         _transport=types.SimpleNamespace(abort=lambda: aborted.append(True)),
     )
-    call = types.SimpleNamespace(_stream=types.SimpleNamespace(connection=connection))
-    _link.bound_frames(call, link._frames_allowed)  # type: ignore[arg-type]
+    _link.bound_frames(connection, link._frames_allowed)  # type: ignore[arg-type]
     # SETTINGS (empty), then RST_STREAM on stream 2, never opened.
     settings = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
     rst = b"\x00\x00\x04\x03\x00\x00\x00\x00\x02" + b"\x00\x00\x00\x00"
@@ -1311,6 +1310,41 @@ def test_a_real_session_over_the_frame_budget_ends_flooded(serve, monkeypatch) -
             return await link._run_session()
 
     assert asyncio.run(run()) == "flooded"
+
+
+def test_frames_are_counted_from_the_moment_the_connection_is_made(monkeypatch) -> None:
+    """The channel's connection counts the healer's frames as soon as it is
+    made, before the Hello is sent: a peer that holds up the Hello (no
+    stream window, say) can't send frames uncounted meanwhile."""
+    monkeypatch.setattr(_link, "MAX_HEALER_FRAMES_PER_MINUTE", 50)
+    link = link_for()
+    aborted: list[bool] = []
+
+    class Transport:
+        def get_extra_info(self, _name: str) -> None:
+            return None
+
+        def write(self, _data: bytes) -> None:
+            pass
+
+        def is_closing(self) -> bool:
+            return False
+
+        def abort(self) -> None:
+            aborted.append(True)
+
+    ping = b"\x00\x00\x08\x06\x00\x00\x00\x00\x00" + b"\x00" * 8
+
+    async def run() -> None:
+        channel = link._channel()
+        protocol = channel._protocol_factory()
+        protocol.connection_made(Transport())  # type: ignore[arg-type]
+        protocol.data_received(ping * 100)
+        channel.close()
+
+    asyncio.run(run())
+    assert aborted
+    assert link._frames_flooded
 
 
 def test_the_heartbeat_interval_from_welcome_is_bounded(monkeypatch) -> None:

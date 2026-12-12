@@ -87,6 +87,7 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from grpclib.client import Channel, Stream
 from grpclib.config import Configuration
 from grpclib.exceptions import ProtocolError
+from grpclib.protocol import Connection, H2Protocol
 
 from . import _admission as adm
 from ._logtext import quoted
@@ -473,14 +474,34 @@ class Link:
         return wait, min(backoff * 2, self.max_backoff)
 
     def _channel(self) -> Channel:
+        """A channel whose connection counts the healer's frames from the
+        moment it is made (bound_frames), before the first send returns:
+        a peer that holds up the Hello (no stream window, say) can't send
+        frames uncounted meanwhile."""
         config = Configuration(ssl_target_name_override=self._server_name)
-        return Channel(self.host, self.port, ssl=self._tls, config=config)
+        channel = Channel(self.host, self.port, ssl=self._tls, config=config)
+        make = channel._protocol_factory
+
+        def counted() -> H2Protocol:
+            protocol = make()
+            made = protocol.connection_made
+
+            def connection_made(transport: asyncio.BaseTransport) -> None:
+                made(transport)
+                bound_frames(protocol.connection, self._frames_allowed)
+
+            protocol.connection_made = connection_made  # type: ignore[method-assign]
+            return protocol
+
+        channel._protocol_factory = counted  # type: ignore[method-assign]
+        return channel
 
     async def _run_session(self) -> str:
         """One connection: 'refused', 'flooded', 'ready' (it got that far and
         stayed up max_backoff seconds), 'brief' (it got that far, for less)
         or 'failed'."""
         self._set_status("connecting", "")
+        self._frames_flooded = False
         channel = self._channel()
         reached = "failed"
         welcomed = 0.0
@@ -499,8 +520,6 @@ class Link:
                 async with asyncio.timeout(CONNECT_TIMEOUT):
                     await call.send_message(pb.ProbeMessage(hello=hello))
                 bound_receive(call, MAX_RECV_BYTES)
-                self._frames_flooded = False
-                bound_frames(call, self._frames_allowed)
                 async with asyncio.timeout(WELCOME_TIMEOUT):
                     welcome = await self._await_welcome(call)
                 if welcome is None:
@@ -1206,8 +1225,8 @@ class _FrameCounter:
             n += 1
 
 
-def bound_frames(call: _Call, allowed: Callable[[int], bool]) -> None:
-    """Counts the HTTP/2 frames the healer sends on this connection: each
+def bound_frames(connection: Connection, allowed: Callable[[int], bool]) -> None:
+    """Counts the HTTP/2 frames the healer sends on connection: each
     read from the socket is counted, by the frame headers in it or the
     events h2 makes of it if more, and allowed is told how many; once it
     says no, the connection is dropped before they are processed. Messages
@@ -1217,7 +1236,6 @@ def bound_frames(call: _Call, allowed: Callable[[int], bool]) -> None:
     their headers, not only by events, since h2 makes none of some (an
     ALTSVC, a RST_STREAM on a stream never opened)."""
     # grpclib has no public hook for this either.
-    connection = call._stream.connection
     feed = connection.feed
     frames = _FrameCounter()
 
