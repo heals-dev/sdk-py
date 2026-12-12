@@ -264,6 +264,12 @@ class Link:
                 del self._buf[:over]
                 self._dropped += over
 
+    def drop(self) -> None:
+        """Counts a signal dropped before it was encoded (its data surely
+        encodes to more than MAX_SIGNAL_BYTES). Safe from any thread."""
+        with self._lock:
+            self._dropped += 1
+
     def stats(self) -> Stats:
         with self._lock:
             return Stats(

@@ -867,6 +867,7 @@ def test_non_finite_numbers_in_signal_data_are_sent_as_strings() -> None:
     p = heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1"))
     data = {"nan": float("nan"), "deep": [float("inf"), {"x": float("-inf")}], "ok": 1.5}
     s = p._wire(heals.Signal(kind="log", source="w", data=data))
+    assert s is not None
     got = s.data
     assert got["nan"] == "NaN"
     assert next(iter(got["deep"])) == "Infinity"

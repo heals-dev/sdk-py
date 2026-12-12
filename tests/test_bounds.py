@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import tracemalloc
 from typing import Any
 
 import pytest
@@ -317,6 +318,27 @@ def test_an_oversized_signal_is_dropped_when_buffered_not_held() -> None:
     batch = out.get_nowait().signals
     assert [s.id for s in batch.signals] == ["ok"]
     assert batch.dropped == 1
+
+
+def test_signal_data_far_too_large_is_dropped_before_it_is_converted() -> None:
+    """Data that can't fit in MAX_SIGNAL_BYTES is dropped and counted without
+    being copied or built into a Struct: a huge input costs the caller little.
+    Data just under the limit still goes."""
+    p = heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1"))
+    huge = {"l": [None] * 1_000_000}
+    tracemalloc.start()
+    try:
+        p.signal("log", "w", data=huge)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1 << 20, f"{peak} bytes for a signal that is dropped"
+    stats = p._link.stats()
+    assert (stats.buffered, stats.dropped) == (0, 1)
+    near = {"s": "x" * 1000, "l": ["y" * 900] * 60, "n": [None] * 500}
+    s = p._wire(heals.Signal(kind="log", source="w", data=near))
+    assert s is not None
+    assert s.ByteSize() <= _link.MAX_SIGNAL_BYTES
 
 
 def test_a_send_that_stalls_ends_the_session(monkeypatch) -> None:

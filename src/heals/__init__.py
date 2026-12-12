@@ -48,7 +48,7 @@ from google.protobuf.timestamp_pb2 import Timestamp
 
 from . import _admission, _tls
 from ._fingerprint import fingerprint
-from ._link import PROTOCOL_VERSION, Link
+from ._link import MAX_SIGNAL_BYTES, PROTOCOL_VERSION, Link
 from ._pb import probe_pb2 as pb
 from ._text import clean, describe
 from ._treat import Executor
@@ -258,10 +258,17 @@ class Probe:
         """Reports a Signal. Raises HealsError, and only that, for a signal
         that can't be sent: no kind or source, an unknown severity, or data
         that isn't JSON-like (other values, numbers out of a double's range,
-        nesting deeper than MAX_DATA_DEPTH)."""
-        self._link.enqueue(self._wire(signal))
+        nesting deeper than MAX_DATA_DEPTH). A signal over MAX_SIGNAL_BYTES
+        encoded is dropped and counted."""
+        wired = self._wire(signal)
+        if wired is None:
+            self._link.drop()
+        else:
+            self._link.enqueue(wired)
 
-    def _wire(self, s: Signal) -> pb.Signal:
+    def _wire(self, s: Signal) -> pb.Signal | None:
+        """The signal as sent; None when its data surely encodes to more than
+        MAX_SIGNAL_BYTES: it would be dropped, so it isn't converted at all."""
         if not s.kind or not s.source:
             msg = "heals: a signal needs a kind and a source"
             raise HealsError(msg)
@@ -270,7 +277,9 @@ class Probe:
             raise HealsError(msg)
         data = Struct()
         try:
-            data.update(_clean(dict(s.data), 1))
+            data.update(_clean(s.data, 1, _Budget(MAX_SIGNAL_BYTES)))
+        except _TooLargeError:
+            return None
         except Exception as err:  # one documented error for bad data
             msg = f"heals: signal data must be JSON-like: {describe(err)}"
             raise HealsError(msg) from err
@@ -335,24 +344,55 @@ def _text(value: str, limit: int) -> str:
     return clean(value, limit)
 
 
-def _clean(value: Any, depth: int) -> Any:
+class _TooLargeError(Exception):
+    """Signal data that surely encodes to more than its budget."""
+
+
+class _Budget:
+    """What signal data may still take encoded, counted as a lower bound: at
+    least 2 bytes for every value, and every key and string its length. Data
+    far too large to send then costs about MAX_SIGNAL_BYTES / 2 steps to
+    refuse, not a full copy and conversion."""
+
+    def __init__(self, left: int) -> None:
+        self.left = left
+
+    def spend(self, n: int) -> None:
+        self.left -= n
+        if self.left < 0:
+            raise _TooLargeError
+
+
+def _clean(value: Any, depth: int, budget: _Budget) -> Any:
     """Every string in value (dict keys and values, at any depth) made valid
     UTF-8 and bounded, and a NaN or infinite float made its proto3 JSON
     spelling ("NaN", "Infinity", "-Infinity"): neither JSON nor the healer
     takes them as numbers. Anything else is left as it is. value is at nesting
-    level depth; past MAX_DATA_DEPTH it is refused (ValueError)."""
+    level depth; past MAX_DATA_DEPTH it is refused (ValueError). Past the
+    budget it is refused too (_TooLargeError); a container's share is spent
+    before it is copied."""
     if isinstance(value, str):
-        return _text(value, 1000)
+        text = _text(value, 1000)
+        budget.spend(len(text))
+        return text
     if isinstance(value, float) and not math.isfinite(value):
         return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
     if isinstance(value, Mapping | list | tuple) and depth > MAX_DATA_DEPTH:
         msg = f"nested deeper than {MAX_DATA_DEPTH} levels"
         raise ValueError(msg)
     if isinstance(value, Mapping):
-        return {
-            (_text(k, 200) if isinstance(k, str) else k): _clean(v, depth + 1)
-            for k, v in value.items()
-        }
+        budget.spend(2 * len(value))
+        return {_key(k, budget): _clean(v, depth + 1, budget) for k, v in value.items()}
     if isinstance(value, list | tuple):
-        return [_clean(v, depth + 1) for v in value]
+        budget.spend(2 * len(value))
+        return [_clean(v, depth + 1, budget) for v in value]
     return value
+
+
+def _key(k: Any, budget: _Budget) -> Any:
+    """A data key, cleaned as _clean does, its length spent."""
+    if not isinstance(k, str):
+        return k
+    text = _text(k, 200)
+    budget.spend(len(text))
+    return text
