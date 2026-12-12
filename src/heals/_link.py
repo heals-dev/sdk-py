@@ -746,11 +746,12 @@ class Link:
 
     def _take(self, max_batch: int, limit: int | None = None) -> tuple[list[pb.Signal], int]:
         """The next batch, under the lock: at most max_batch signals and
-        MAX_BATCH_BYTES encoded, from the first limit buffered (all by
+        MAX_BATCH_BYTES as sent, framing included (each signal's tag and
+        length, and _BATCH_FRAMING), from the first limit buffered (all by
         default), and how many it took off the buffer, decoded. A signal over
         MAX_SIGNAL_BYTES is dropped and counted."""
         batch: list[pb.Signal] = []
-        size = taken = 0
+        size, taken = _BATCH_FRAMING, 0
         for encoded in self._buf:
             if len(batch) >= max_batch or (limit is not None and taken >= limit):
                 break
@@ -759,10 +760,11 @@ class Link:
                 self._dropped += 1
                 taken += 1
                 continue
-            if batch and size + n > MAX_BATCH_BYTES:
+            framed = 1 + _varint_size(n) + n  # the field's tag and length too
+            if batch and size + framed > MAX_BATCH_BYTES:
                 break
             batch.append(pb.Signal.FromString(encoded))
-            size += n
+            size += framed
             taken += 1
         del self._buf[:taken]
         return batch, taken
@@ -895,6 +897,16 @@ async def _unless[T](stopped: asyncio.Event, work: Coroutine[Any, Any, T]) -> T 
     with contextlib.suppress(asyncio.CancelledError):
         await task
     return None
+
+
+#: Room kept in a batch for its own fields (dropped, batch_id) and the
+#: ProbeMessage around it: each a tag, a length or a varint of at most 10 bytes.
+_BATCH_FRAMING = 32
+
+
+def _varint_size(n: int) -> int:
+    """How many bytes n takes as a protobuf varint."""
+    return max(1, (n.bit_length() + 6) // 7)
 
 
 def _encode(signal: pb.Signal) -> bytes | None:

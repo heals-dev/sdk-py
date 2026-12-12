@@ -341,6 +341,27 @@ def test_signal_data_far_too_large_is_dropped_before_it_is_converted() -> None:
     assert s.ByteSize() <= _link.MAX_SIGNAL_BYTES
 
 
+def test_a_full_batch_is_at_most_max_batch_bytes_as_sent() -> None:
+    """Each signal's tag and length, the batch's own fields and the
+    ProbeMessage around it count towards MAX_BATCH_BYTES too."""
+    link = Link(
+        addr="127.0.0.1:1", patient="p", probe_kind="sdk-py", probe_version="0", max_buffer=1000
+    )
+    s = pb.Signal(id="x")
+    s.subject = "a" * (2100 - s.ByteSize() - 3)
+    assert s.ByteSize() == 2100
+    for _ in range(600):
+        link.enqueue(s)
+    with link._lock:
+        batch, _ = link._take(1000)
+    assert len(batch) > 400
+    msg = pb.ProbeMessage(
+        signals=pb.SignalBatch(signals=batch, dropped=2**64 - 1, batch_id=2**64 - 1)
+    )
+    assert msg.ByteSize() <= _link.MAX_BATCH_BYTES
+    assert [_link._varint_size(n) for n in (0, 127, 128, 2**64 - 1)] == [1, 1, 2, 10]
+
+
 def test_a_send_that_stalls_ends_the_session(monkeypatch) -> None:
     """A healer that withholds flow-control window: the send never finishes.
     The session ends at the send deadline, and the link reconnects."""
