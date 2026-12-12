@@ -532,6 +532,28 @@ def test_after_max_bad_signatures_steps_are_refused_unchecked(signer, monkeypatc
     ).outcome == (pb.OUTCOME_APPLIED)
 
 
+def test_a_rate_limit_of_zero_refuses_every_step(signer) -> None:
+    """max_treatments_per_minute = 0 is honoured, not replaced by a default."""
+    state, bump = counter()
+    p = heals.Probe(
+        heals.Config(
+            patient="payments",
+            healer="127.0.0.1:1",
+            healer_keys=[signer.path],
+            max_treatments_per_minute=0,
+        )
+    )
+    p.remedy(bump)
+    p.start()
+    try:
+        ex = p._executor
+        assert ex is not None
+        assert ex.handle(signer.sign(), "s-1").reject_reason == pb.REJECT_REASON_RATE_LIMITED
+    finally:
+        p.stop()
+    assert state[0] == 0
+
+
 def test_a_clock_stepped_back_does_not_readmit_a_forgotten_nonce(signer) -> None:
     """A wall clock stepped back past the time a nonce was forgotten at doesn't
     make its step fresh again: the executor's time never moves back."""

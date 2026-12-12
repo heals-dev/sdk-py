@@ -97,7 +97,7 @@ class Config:
     #: Ed25519 is refused unless listed here; the default is ML-DSA-87 and ECDSA P-384.
     allowed_algorithms: tuple[str, ...] = _admission.DEFAULT_ALLOWED
     kill_switch: bool = False  # start with treatments refused
-    max_treatments_per_minute: int = 6
+    max_treatments_per_minute: int = 6  # 0 refuses every step (rate_limited)
     remedy_timeout: float = 10.0  # seconds, for one remedy
     #: Treatments running or waiting at once; more are refused as rate_limited.
     max_treatments_in_flight: int = 4

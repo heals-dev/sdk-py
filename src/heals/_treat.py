@@ -124,7 +124,8 @@ class Executor:
         self._kill = threading.Event()
         if kill_switch:
             self._kill.set()
-        self._per_minute = per_minute if per_minute > 0 else 6
+        # 0 refuses every step (rate_limited): an owner's choice, not a default.
+        self._per_minute = max(per_minute, 0)
         self._timeout = timeout if timeout > 0 else 10.0
         self._allowed = allowed
         self._now = now
