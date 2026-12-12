@@ -3,6 +3,7 @@ name = "heals"
 version = "0.1.0"
 description = "The heals probe for Python services: register remedies, report what goes wrong, and run signed treatments from the heals healer."
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.15"
 dependencies = [
   "grpclib>=0.4.9",
