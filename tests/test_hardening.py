@@ -807,6 +807,31 @@ def test_a_flood_of_one_signal_pushes_out_its_own_repeats_not_other_signals() ->
     assert (len(batch), taken) == (2, 2)
     assert link._per_fp == {"d": 1}
     assert link._fps == ["d"]
+    assert link._per_src == {"\x00": 1}
+    assert link._srcs == ["\x00"]
+
+
+def test_a_flood_with_varying_subjects_pushes_out_only_its_own_kind_and_source() -> None:
+    """A flood whose subject varies gives each signal its own fingerprint:
+    the buffer then drops from the kind and source with the most signals,
+    so other incidents waiting outlive it."""
+    link = link_for(max_buffer=10)
+
+    def sig(id: str, kind: str, source: str) -> pb.Signal:
+        return pb.Signal(id=id, type=kind, source=source, fingerprint=id)
+
+    link.enqueue(sig("crit", "heals.signal.crash", "payments"))
+    link.enqueue(sig("other", "heals.signal.error", "orders"))
+    link.enqueue(sig("same-source", "heals.signal.error", "api"))
+    for i in range(100):
+        link.enqueue(sig(f"n{i}", "heals.signal.crash", "api"))
+    ids = [pb.Signal.FromString(b).id for b in link._buf]
+    assert ids == ["crit", "other", "same-source"] + [f"n{i}" for i in range(93, 100)]
+    assert link.stats().dropped == 93
+    link._take(100)
+    assert not link._per_fp
+    assert not link._per_src
+    assert not link._srcs
 
 
 def test_buffered_and_pending_signals_are_kept_encoded() -> None:

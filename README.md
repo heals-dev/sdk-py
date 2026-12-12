@@ -110,9 +110,12 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   twice a second. Everything for the healer goes through one
   bounded queue to one sender, so a slow healer holds signals in the bounded
   buffer (`max_buffer`) rather than growing memory. When the buffer is
-  full, the oldest signal of the fingerprint with the most buffered is
-  dropped and counted, so a flood of one signal (an error any client can
-  trigger) pushes out its own repeats, not other incidents. Buffered signals and
+  full, the oldest signal of the fingerprint with the most buffered,
+  within the kind and source with the most, is dropped and counted, so a
+  flood of one signal (an error any client can trigger) pushes out its own
+  repeats, not other incidents, and one whose subject varies (a client's
+  input in it) only signals of its own kind and source. Keep a client's
+  input out of the kind and source. Buffered signals and
   pending batches are kept encoded, so they hold at most `max_buffer` times
   64 KiB and `max_pending` times 1 MiB, however compact the data; batches
   wait to go out encoded too, and are decoded one at a time as they are sent. The healer answers

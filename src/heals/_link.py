@@ -4,8 +4,9 @@ The link runs on its own asyncio event loop (in the probe's background
 thread) and speaks gRPC with grpclib over the standard ``ssl`` module: dial
 out, Hello, wait for Welcome, then signal batches and heartbeats. A bounded
 buffer holds signals while the healer is unreachable; when it is full the
-oldest signal of the fingerprint with the most buffered is dropped and
-counted (so one noisy signal can't push out the others), and the count goes
+oldest signal of the fingerprint with the most buffered, within the kind
+and source with the most, is dropped and counted (so one noisy signal can't
+push out the others), and the count goes
 out with the next batch.
 
 Delivery: a healer that speaks protocol 1.2 says so in Welcome and then
@@ -334,10 +335,13 @@ class Link:
         # bounded by max_buffer * MAX_SIGNAL_BYTES and max_pending *
         # MAX_BATCH_BYTES; they are decoded only to be sent.
         self._buf: list[bytes] = []
-        # The fingerprint of each buffered signal (same order), and how many
-        # of each are buffered: the buffer drops from the largest.
+        # The fingerprint, and the kind and source, of each buffered signal
+        # (same order), and how many of each are buffered: the buffer drops
+        # from the largest fingerprint of the largest kind and source.
         self._fps: list[str] = []
+        self._srcs: list[str] = []
         self._per_fp: collections.Counter[str] = collections.Counter()
+        self._per_src: collections.Counter[str] = collections.Counter()
         self._dropped = 0
         self._status = "disconnected"
         self._session = ""
@@ -369,9 +373,11 @@ class Link:
 
     def enqueue(self, signal: pb.Signal) -> None:
         """Buffers a signal; when the buffer is full, the oldest signal of the
-        fingerprint with the most buffered is dropped (of those tied, the
-        oldest), so a flood of one signal (say, an error any client can
-        trigger) pushes out its own repeats, not other incidents. A
+        fingerprint with the most buffered, within the kind and source with
+        the most, is dropped (of those tied, the oldest), so a flood of one
+        signal (say, an error any client can trigger) pushes out its own
+        repeats, not other incidents, and one whose subject varies (a
+        client's input in it) only signals of its own kind and source. A
         signal over MAX_SIGNAL_BYTES encoded, or one that can't be encoded, is
         dropped and counted at once, so the buffer never holds one while the
         healer is unreachable. It is kept encoded: decoded, compact data can
@@ -383,25 +389,38 @@ class Link:
             return
         with self._lock:
             self._buf.append(encoded)
+            src = f"{signal.type}\x00{signal.source}"
             self._fps.append(signal.fingerprint)
+            self._srcs.append(src)
             self._per_fp[signal.fingerprint] += 1
+            self._per_src[src] += 1
             while len(self._buf) > self.max_buffer:
                 self._drop_one()
 
     def _drop_one(self) -> None:
         """Drops the oldest buffered signal of the fingerprint with the most
-        buffered (of those tied, the oldest), and counts it. Under the lock."""
-        most = max(self._per_fp.values())
-        i = next(i for i, fp in enumerate(self._fps) if self._per_fp[fp] == most)
-        self._forget(self._fps[i])
-        del self._buf[i], self._fps[i]
+        buffered, within the kind and source with the most (of those tied,
+        the oldest), and counts it. Under the lock."""
+        most = max(self._per_src.values())
+        src = next(s for s in self._srcs if self._per_src[s] == most)
+        top = max(self._per_fp[fp] for fp, s in zip(self._fps, self._srcs, strict=True) if s == src)
+        i = next(
+            i
+            for i, (fp, s) in enumerate(zip(self._fps, self._srcs, strict=True))
+            if s == src and self._per_fp[fp] == top
+        )
+        self._forget(self._fps[i], src)
+        del self._buf[i], self._fps[i], self._srcs[i]
         self._dropped += 1
 
-    def _forget(self, fp: str) -> None:
-        """One fewer signal of fp buffered. Under the lock."""
+    def _forget(self, fp: str, src: str) -> None:
+        """One fewer signal of fp, and of src, buffered. Under the lock."""
         self._per_fp[fp] -= 1
         if not self._per_fp[fp]:
             del self._per_fp[fp]
+        self._per_src[src] -= 1
+        if not self._per_src[src]:
+            del self._per_src[src]
 
     def drop(self) -> None:
         """Counts a signal dropped before it was encoded (its data surely
@@ -937,9 +956,9 @@ class Link:
             batch.append(pb.Signal.FromString(encoded))
             size += framed
             taken += 1
-        for fp in self._fps[:taken]:
-            self._forget(fp)
-        del self._buf[:taken], self._fps[:taken]
+        for fp, src in zip(self._fps[:taken], self._srcs[:taken], strict=True):
+            self._forget(fp, src)
+        del self._buf[:taken], self._fps[:taken], self._srcs[:taken]
         return batch, taken
 
     def _keep(self, sb: pb.SignalBatch) -> None:

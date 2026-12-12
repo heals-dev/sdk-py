@@ -96,7 +96,7 @@ class Signal:
     """Something that went wrong, or a vital worth knowing."""
 
     kind: str  # crash, vital, telemetry, log, ...
-    source: str  # what reports it, e.g. "worker"
+    source: str  # what reports it, e.g. "worker": a name from the code, not a client's input
     subject: str = ""  # what it is about, e.g. "orders"
     severity: str = "error"  # debug, info, warning, error, critical
     data: Mapping[str, Any] = field(default_factory=dict)  # JSON-like, small, no secrets
