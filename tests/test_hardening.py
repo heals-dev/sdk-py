@@ -332,7 +332,7 @@ def test_signal_data_is_bounded_in_depth_and_errors_are_heals_errors() -> None:
 def test_nul_in_signal_text_becomes_a_replacement_character() -> None:
     p = heals.Probe(heals.Config(patient="payments", healer="127.0.0.1:1"))
     p.signal("cr\x00sh", "w\x00", "s\x00", data={"k\x00": ["v\x00", {"n": "\x00"}]})
-    sig = p._link._buf[-1]
+    sig = pb.Signal.FromString(p._link._buf[-1])
     assert "\x00" not in sig.type + sig.source + sig.subject
     assert sig.source == "w�"
     assert "k�" in sig.data
@@ -414,7 +414,7 @@ def test_an_error_whose_text_cant_be_rendered_is_a_failure_not_success(signer) -
 def test_crash_with_an_error_that_cant_be_rendered_still_reports() -> None:
     p = heals.Probe(heals.Config(patient="payments", healer="127.0.0.1:1"))
     p.crash("w", "s", UnprintableError())
-    assert p._link._buf[-1].data["reason"] == "UnprintableError"
+    assert pb.Signal.FromString(p._link._buf[-1]).data["reason"] == "UnprintableError"
 
 
 def test_an_exception_after_the_remedy_started_is_failed_not_rejected(signer, monkeypatch) -> None:
@@ -603,3 +603,25 @@ def test_a_log_handler_that_reports_signals_cant_deadlock_a_give_up() -> None:
     finally:
         logging.getLogger("heals").removeHandler(handler)
     assert link.stats().buffered >= 2  # the handler's signals
+
+
+def test_buffered_and_pending_signals_are_kept_encoded() -> None:
+    """Compact data (a long list of booleans) takes many times its encoded
+    size once decoded: the buffer and pending batches keep the encoding, so
+    what they hold is bounded by bytes, not by count alone."""
+    link = link_for()
+    link._acks = True
+    data = Struct()
+    data.update({"flags": [True] * 10_000})
+    link.enqueue(pb.Signal(id="compact", data=data))
+    assert all(isinstance(b, bytes) for b in link._buf)
+    assert sum(len(b) for b in link._buf) < 64 << 10
+    out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+    asyncio.run(link._flush(out, 500))
+    sent = out.get_nowait().signals
+    assert list(sent.signals[0].data["flags"])[:2] == [True, True]
+    (kept,) = link._pending.values()
+    assert isinstance(kept.encoded, bytes)
+    # Resent after a reconnect, decoded again from the encoding.
+    asyncio.run(link._resend_pending(out))
+    assert out.get_nowait().signals == sent

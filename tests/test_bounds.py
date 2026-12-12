@@ -136,7 +136,7 @@ def test_text_is_made_valid_utf8_and_bounded() -> None:
         surrogate,
         data={surrogate: [surrogate, {"n": surrogate}], "long": "x" * 5000, "n": 1},
     )
-    sig = p._link._buf[-1]
+    sig = pb.Signal.FromString(p._link._buf[-1])
     raw = sig.SerializeToString()
     assert raw
     assert "\ufffd" in sig.source

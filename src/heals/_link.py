@@ -225,14 +225,17 @@ class Link:
         self.max_outbound = max_outbound if max_outbound > 0 else 16
 
         self._lock = threading.Lock()
-        self._buf: list[pb.Signal] = []
+        # Signals and pending batches are kept encoded, so what they hold is
+        # bounded by max_buffer * MAX_SIGNAL_BYTES and max_pending *
+        # MAX_BATCH_BYTES; they are decoded only to be sent.
+        self._buf: list[bytes] = []
         self._dropped = 0
         self._status = "disconnected"
         self._session = ""
         self._sent = 0
         self._acks = False
         self._next_batch = 1
-        self._pending: dict[int, pb.SignalBatch] = {}
+        self._pending: dict[int, _Kept] = {}
         self._resend: set[int] = set()
         self._sends: dict[int, int] = {}  # sends of each pending batch
         # Batches given up, to be logged once the lock is released.
@@ -247,13 +250,15 @@ class Link:
         """Buffers a signal, dropping the oldest when the buffer is full. A
         signal over MAX_SIGNAL_BYTES encoded, or one that can't be encoded, is
         dropped and counted at once, so the buffer never holds one while the
-        healer is unreachable. Safe from any thread."""
-        if _encoded_size(signal) > MAX_SIGNAL_BYTES:
+        healer is unreachable. It is kept encoded: decoded, compact data can
+        take many times its encoded size. Safe from any thread."""
+        encoded = _encode(signal)
+        if encoded is None:
             with self._lock:
                 self._dropped += 1
             return
         with self._lock:
-            self._buf.append(signal)
+            self._buf.append(encoded)
             over = len(self._buf) - self.max_buffer
             if over > 0:
                 del self._buf[:over]
@@ -657,22 +662,21 @@ class Link:
     def _take(self, max_batch: int, limit: int | None = None) -> tuple[list[pb.Signal], int]:
         """The next batch, under the lock: at most max_batch signals and
         MAX_BATCH_BYTES encoded, from the first limit buffered (all by
-        default), and how many it took off the buffer. A signal over
-        MAX_SIGNAL_BYTES, or one that can't be encoded, is dropped and
-        counted."""
+        default), and how many it took off the buffer, decoded. A signal over
+        MAX_SIGNAL_BYTES is dropped and counted."""
         batch: list[pb.Signal] = []
         size = taken = 0
-        for signal in self._buf:
+        for encoded in self._buf:
             if len(batch) >= max_batch or (limit is not None and taken >= limit):
                 break
-            n = _encoded_size(signal)
+            n = len(encoded)
             if n > MAX_SIGNAL_BYTES:
                 self._dropped += 1
                 taken += 1
                 continue
             if batch and size + n > MAX_BATCH_BYTES:
                 break
-            batch.append(signal)
+            batch.append(pb.Signal.FromString(encoded))
             size += n
             taken += 1
         del self._buf[:taken]
@@ -690,7 +694,7 @@ class Link:
                 return
             sb.batch_id = self._next_batch
             self._next_batch += 1
-            self._pending[sb.batch_id] = sb
+            self._pending[sb.batch_id] = _Kept(sb.SerializeToString(), len(sb.signals), sb.dropped)
             self._sends[sb.batch_id] = 1
             if len(self._pending) > self.max_pending:
                 self._give_up(min(self._pending), "no ack for batch")
@@ -703,8 +707,8 @@ class Link:
         gone = self._pending.pop(batch_id)
         self._resend.discard(batch_id)
         self._sends.pop(batch_id, None)
-        self._dropped += len(gone.signals) + gone.dropped
-        self._given_up.append((why, batch_id, len(gone.signals)))
+        self._dropped += gone.signals + gone.dropped
+        self._given_up.append((why, batch_id, gone.signals))
 
     def _warn_given_up(self) -> None:
         """Logs the batches given up so far. Never under the lock."""
@@ -723,7 +727,7 @@ class Link:
                 self._give_up(i, f"no ack after {MAX_BATCH_SENDS} sends for batch")
                 continue
             self._sends[i] = self._sends.get(i, 0) + 1
-            batches.append(self._pending[i])
+            batches.append(self._pending[i].batch())
         return batches
 
     def _ack(self, ack: pb.BatchAck) -> None:
@@ -748,14 +752,13 @@ class Link:
         with self._lock:
             if self._acks:
                 ids = sorted(self._pending)
-                batches = self._again(ids[:1]) + [self._pending[i] for i in ids[1:]]
+                batches = self._again(ids[:1]) + [self._pending[i].batch() for i in ids[1:]]
             else:
-                batches = [
-                    pb.SignalBatch(
-                        signals=self._pending[i].signals, dropped=self._pending[i].dropped
-                    )
-                    for i in sorted(self._pending)
-                ]
+                batches = []
+                for i in sorted(self._pending):
+                    b = self._pending[i].batch()
+                    b.ClearField("batch_id")
+                    batches.append(b)
                 self._pending.clear()
                 self._sends.clear()
             self._resend.clear()
@@ -799,16 +802,29 @@ async def _unless[T](stopped: asyncio.Event, work: Coroutine[Any, Any, T]) -> T 
     return None
 
 
-def _encoded_size(signal: pb.Signal) -> int:
-    """The signal's encoded size; over MAX_SIGNAL_BYTES when it can't be
+def _encode(signal: pb.Signal) -> bytes | None:
+    """The signal encoded; None when it is over MAX_SIGNAL_BYTES or can't be
     encoded. It is checked as it is sent, inside a batch inside a message:
     data that nests just within protobuf's depth limit on its own is past it
     there."""
     try:
         pb.ProbeMessage(signals=pb.SignalBatch(signals=[signal])).SerializeToString()
-        return len(signal.SerializeToString())
+        encoded = signal.SerializeToString()
     except Exception:  # noqa: BLE001 - an unencodable signal is dropped, never sent
-        return MAX_SIGNAL_BYTES + 1
+        return None
+    return encoded if len(encoded) <= MAX_SIGNAL_BYTES else None
+
+
+@dataclass(frozen=True)
+class _Kept:
+    """A pending batch, encoded, with what giving it up reports."""
+
+    encoded: bytes
+    signals: int
+    dropped: int
+
+    def batch(self) -> pb.SignalBatch:
+        return pb.SignalBatch.FromString(self.encoded)
 
 
 def own_session(session: str, nonce: bytes) -> bool:
