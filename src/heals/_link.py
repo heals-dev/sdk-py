@@ -196,6 +196,8 @@ class Link:
         self._pending: dict[int, pb.SignalBatch] = {}
         self._resend: set[int] = set()
         self._sends: dict[int, int] = {}  # sends of each pending batch
+        # Batches given up, to be logged once the lock is released.
+        self._given_up: list[tuple[str, int, int]] = []
         self._in_flight = 0
         self._refused = 0
         # Sessions whose stream is being served: a treatment is told whether
@@ -610,14 +612,24 @@ class Link:
             self._sends[sb.batch_id] = 1
             if len(self._pending) > self.max_pending:
                 self._give_up(min(self._pending), "no ack for batch")
+        self._warn_given_up()
 
     def _give_up(self, batch_id: int, why: str) -> None:
-        """Drops a pending batch and counts its signals. Under the lock."""
+        """Drops a pending batch and counts its signals. Under the lock, so
+        the warning only waits in _given_up: a logging handler may report a
+        signal, and enqueue takes the same lock (see _warn_given_up)."""
         gone = self._pending.pop(batch_id)
         self._resend.discard(batch_id)
         self._sends.pop(batch_id, None)
         self._dropped += len(gone.signals) + gone.dropped
-        log.warning("heals: %s %d; %d signals dropped", why, batch_id, len(gone.signals))
+        self._given_up.append((why, batch_id, len(gone.signals)))
+
+    def _warn_given_up(self) -> None:
+        """Logs the batches given up so far. Never under the lock."""
+        with self._lock:
+            gone, self._given_up = self._given_up, []
+        for why, batch_id, n in gone:
+            log.warning("heals: %s %d; %d signals dropped", why, batch_id, n)
 
     def _again(self, ids: list[int]) -> list[pb.SignalBatch]:
         """The pending batches of ids to send once more, each counted; one
@@ -665,6 +677,7 @@ class Link:
                 self._pending.clear()
                 self._sends.clear()
             self._resend.clear()
+        self._warn_given_up()
         for b in batches:
             await out.put(pb.ProbeMessage(signals=b))
 
@@ -672,6 +685,7 @@ class Link:
         with self._lock:
             batches = self._again([i for i in sorted(self._resend) if i in self._pending])
             self._resend.clear()
+        self._warn_given_up()
         for b in batches:
             await out.put(pb.ProbeMessage(signals=b))
 

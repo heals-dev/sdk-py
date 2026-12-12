@@ -572,3 +572,34 @@ def test_a_reconnect_counts_a_send_only_for_the_oldest_pending_batch() -> None:
     assert link.stats().pending == 2
     assert link.stats().dropped == 1
     assert sorted(link._sends.values()) == [1, 1]
+
+
+def test_a_log_handler_that_reports_signals_cant_deadlock_a_give_up() -> None:
+    """A batch is given up while the link's lock is held; its warning is
+    written after, so a handler that reports the warning as a signal works."""
+    link = link_for(max_pending=1)
+    link._acks = True
+
+    class Report(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            link.enqueue(pb.Signal(id="log", type=record.getMessage()[:50]))
+
+    handler = Report()
+    logging.getLogger("heals").addHandler(handler)
+    try:
+        out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
+
+        def run() -> None:
+            for i in range(2):  # the 2nd batch pushes the 1st out
+                link.enqueue(pb.Signal(id=f"s{i}"))
+                asyncio.run(link._flush(out, 1))
+            for _ in range(SENDS + 1):  # and the 2nd is given up after its sends
+                asyncio.run(link._resend_pending(out))
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(5)
+        assert not t.is_alive(), "giving up a batch deadlocked on the link's lock"
+    finally:
+        logging.getLogger("heals").removeHandler(handler)
+    assert link.stats().buffered >= 2  # the handler's signals
