@@ -52,7 +52,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from google.protobuf import json_format
-from google.protobuf.message import DecodeError
 
 from . import _admission as adm
 from ._logtext import quoted
@@ -551,16 +550,62 @@ def _spawn(work: Callable[[], None]) -> None:
 def rejected(
     envelope: pb.SignedEnvelope, step: pb.TreatmentStep | None, reason: adm.Reason
 ) -> pb.TreatmentResult:
-    """A REJECTED result, naming the step when the payload can be read."""
-    if step is None:
-        step = pb.TreatmentStep()
-        try:
-            step.ParseFromString(envelope.payload)
-        except DecodeError:
-            step = pb.TreatmentStep()
+    """A REJECTED result, naming the step. Without a verified step its ids
+    come from the unverified payload, read by label (they only name the
+    answer)."""
+    treatment_id, step_index = (
+        (step.treatment_id, step.step_index) if step is not None else label(envelope.payload)
+    )
     return pb.TreatmentResult(
-        treatment_id=step.treatment_id,
-        step_index=step.step_index,
+        treatment_id=treatment_id,
+        step_index=step_index,
         outcome=pb.OUTCOME_REJECTED,
         reject_reason=reason.wire(),
     )
+
+
+def label(payload: bytes) -> tuple[str, int]:
+    """The treatment_id (field 1) and step_index (field 2) of an unverified
+    TreatmentStep payload, read off the wire: every other field is skipped
+    by its wire type, never decoded, so a peer without the signing key can't
+    make a refusal cost a parse of its params. ("", 0) when the payload is
+    not well formed."""
+    treatment_id, step_index = b"", 0
+    i, n = 0, len(payload)
+    try:
+        while i < n:
+            tag, i = _varint(payload, i)
+            field, wire = tag >> 3, tag & 7
+            if wire == 0:
+                value, i = _varint(payload, i)
+                if field == 2:
+                    step_index = value & 0xFFFFFFFF
+            elif wire == 2:
+                size, i = _varint(payload, i)
+                if i + size > n:
+                    return "", 0
+                if field == 1:
+                    treatment_id = payload[i : i + size]
+                i += size
+            elif wire in (1, 5):
+                i += 8 if wire == 1 else 4
+                if i > n:
+                    return "", 0
+            else:
+                return "", 0
+        return treatment_id.decode(), step_index
+    except IndexError, UnicodeDecodeError:
+        return "", 0
+
+
+def _varint(data: bytes, i: int) -> tuple[int, int]:
+    """The varint at data[i] and the index past it; IndexError when it is
+    cut short or longer than 10 bytes."""
+    value = 0
+    for shift in range(0, 70, 7):
+        b = data[i]
+        i += 1
+        value |= (b & 0x7F) << shift
+        if b < 0x80:
+            return value, i
+    raise IndexError

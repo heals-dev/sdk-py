@@ -28,7 +28,9 @@ Welcome whose session id doesn't start with their hex and a "." is not for
 this connection, and the link drops it and reconnects. So a session id, and
 every step signed for it, belongs to one connection, whoever answers as the
 healer. Connecting (TCP and TLS) and the Welcome each have a deadline, a
-message from the healer may be at most MAX_RECV_BYTES, and a batch carries at
+message from the healer may be at most MAX_RECV_BYTES, the healer may send at
+most MAX_HEALER_MESSAGES_PER_MINUTE (past it the session ends and the link
+reconnects after the longest backoff), and a batch carries at
 most MAX_BATCH_BYTES (a signal over MAX_SIGNAL_BYTES, or one that can't be
 encoded, is dropped and counted, as it is buffered). A message to the healer
 that can't be sent within SEND_TIMEOUT (a healer that stops reading, or
@@ -108,6 +110,13 @@ MAX_BATCH_SENDS = 5
 #: session is taken as lost. The healer answers every heartbeat, so a live
 #: healer is never silent that long.
 IDLE_HEARTBEATS = 3
+#: The most messages the healer may send in a minute (counted in fixed
+#: windows on the monotonic clock). A healer sends about one message per
+#: heartbeat and per batch, and its treatment requests are rate limited; past
+#: this the session ends and the reconnect waits the longest backoff, so a
+#: peer that floods the link without the signing key can't keep the service
+#: busy decoding.
+MAX_HEALER_MESSAGES_PER_MINUTE = 1000
 #: Results sent but not yet confirmed (see _Unconfirmed) kept per session.
 MAX_UNCONFIRMED = 64
 
@@ -129,6 +138,10 @@ class Stats:
 
 class _RefusedError(Exception):
     pass
+
+
+class _FloodedError(Exception):
+    """The healer sent more than MAX_HEALER_MESSAGES_PER_MINUTE."""
 
 
 class _Outbound(asyncio.Queue[pb.ProbeMessage]):
@@ -255,6 +268,7 @@ class Link:
         max_pending: int = 64,
         max_in_flight: int = 4,
         max_outbound: int = 16,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.addr = addr
         self.host, self.port = split_addr(addr)
@@ -273,6 +287,7 @@ class Link:
         self.max_pending = max_pending if max_pending > 0 else 64
         self.max_in_flight = max_in_flight if max_in_flight > 0 else 4
         self.max_outbound = max_outbound if max_outbound > 0 else 16
+        self._clock = clock
 
         self._lock = threading.Lock()
         # Signals and pending batches are kept encoded, so what they hold is
@@ -347,15 +362,20 @@ class Link:
                 self._set_status("disconnected", "")
                 if outcome is None:
                     return
-                if outcome == "ready":
-                    backoff = self.min_backoff
-                wait = self.max_backoff if outcome == "refused" else backoff
+                wait, backoff = self._retry(outcome, backoff)
                 log.debug("heals: healer link down, retrying in %.1fs", wait)
                 jitter = random.uniform(0, wait / 4)  # noqa: S311 - jitter, not security
                 await _unless(stopped, asyncio.sleep(wait + jitter))
-                backoff = min(backoff * 2, self.max_backoff)
         finally:
             watch.cancel()
+
+    def _retry(self, outcome: str, backoff: float) -> tuple[float, float]:
+        """After a session that ended with outcome: how long to wait before
+        the next (jitter aside), and the backoff after that one."""
+        if outcome == "ready":
+            backoff = self.min_backoff
+        wait = self.max_backoff if outcome in ("refused", "flooded") else backoff
+        return wait, min(backoff * 2, self.max_backoff)
 
     def _channel(self) -> Channel:
         config = Configuration(ssl_target_name_override=self._server_name)
@@ -399,6 +419,12 @@ class Link:
                 await self._serve(call, welcome, out)
         except _RefusedError:
             return "refused"
+        except _FloodedError:
+            log.warning(
+                "heals: the healer sent more than %d messages in a minute; reconnecting later",
+                MAX_HEALER_MESSAGES_PER_MINUTE,
+            )
+            return "flooded"
         except Exception as err:  # noqa: BLE001 - any failure of the link means: reconnect
             log.debug("heals: healer link: %s: %s", type(err).__name__, quoted(err))
         finally:
@@ -516,7 +542,10 @@ class Link:
         leftover: _Leftover | None = None,
     ) -> None:
         """Reads until the stream ends; a healer silent for idle seconds (no
-        message of any kind) ends the session, so a dead peer is noticed."""
+        message of any kind) ends the session, so a dead peer is noticed, and
+        so does one that sends more than MAX_HEALER_MESSAGES_PER_MINUTE
+        (_FloodedError)."""
+        window, heard = self._clock(), 0
         while True:
             try:
                 async with asyncio.timeout(idle):
@@ -526,6 +555,11 @@ class Link:
                 raise ConnectionError(why) from None
             if msg is None:
                 return
+            if (now := self._clock()) - window >= 60:
+                window, heard = now, 0
+            heard += 1
+            if heard > MAX_HEALER_MESSAGES_PER_MINUTE:
+                raise _FloodedError
             kind = msg.WhichOneof("body")
             if kind == "heartbeat" and unconfirmed is not None:
                 unconfirmed.answered()

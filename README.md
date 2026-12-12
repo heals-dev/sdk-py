@@ -72,7 +72,11 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   answers as the healer. Connecting (TCP and TLS) and the Welcome each have a
   10 s deadline, a message from the healer may be at most 64 KiB (its
   treatment steps are a few KiB; the bound keeps what one unverified
-  message makes the probe decode small), and one
+  message makes the probe decode small), the healer may send at most 1000
+  messages a minute (past that the session ends and the probe reconnects
+  after the longest backoff), a step refused before its signature is
+  checked is named by reading only its ids off the wire, never its params,
+  and one
   that can't be sent to the healer within 30 s (a healer that stops reading)
   ends the session, so the probe reconnects. Text from the healer (a refusal,
   a session id, a treatment id) is logged quoted and cut to 200 characters,

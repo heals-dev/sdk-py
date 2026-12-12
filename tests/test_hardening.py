@@ -938,3 +938,73 @@ def test_an_undelivered_overrun_is_rolled_back_as_it_lands(signer) -> None:
     with ex._lock:  # the rollback runs under it
         assert state[0] == 0
     assert failed.undo_ref not in ex._undo
+
+
+# ---- Unverified payloads and a flooding healer ---------------------------------
+
+
+def test_a_refusal_labels_an_unverified_step_without_parsing_it(signer, monkeypatch) -> None:
+    """A step refused before its signature is checked is named from its
+    payload read by label: its params are never parsed."""
+    step = signer.step(treatment_id="t-9", step_index=7, params={"a": list(range(500))})
+    parsed: list[int] = []
+    real = pb.TreatmentStep.ParseFromString
+    monkeypatch.setattr(
+        pb.TreatmentStep, "ParseFromString", lambda *a: parsed.append(1) or real(*a)
+    )
+    env = pb.SignedEnvelope(payload=step.SerializeToString())
+    r = heals_treat.rejected(env, None, adm.Reason.RATE_LIMITED)
+    assert (r.treatment_id, r.step_index) == ("t-9", 7)
+    assert not parsed
+
+
+def test_label_reads_what_a_parse_reads_and_nothing_from_a_malformed_payload(signer) -> None:
+    step = signer.step(treatment_id="tid", step_index=2**32 - 1)
+    payload = step.SerializeToString()
+    assert heals_treat.label(payload) == ("tid", 2**32 - 1)
+    # A later occurrence wins, as in a parse; fixed-size fields are skipped.
+    extra = pb.TreatmentStep(treatment_id="again", step_index=3).SerializeToString()
+    assert heals_treat.label(payload + extra) == ("again", 3)
+    assert heals_treat.label(b"\x0d\x01\x02\x03\x04\x10\x05") == ("", 5)  # fixed32 then field 2
+    assert heals_treat.label(b"\x09" + bytes(8) + b"\x0a\x01x") == ("x", 0)  # fixed64
+    for bad in (
+        payload[:-1],  # cut short
+        b"\x0a\x05ab",  # length past the end
+        b"\x08" + b"\xff" * 11,  # varint too long
+        b"\x0b",  # a group
+        b"\x0a\x01\xff",  # treatment_id not UTF-8
+        b"\x0d\x01",  # fixed32 cut short
+    ):
+        assert heals_treat.label(bad) == ("", 0), bad
+
+
+def test_a_healer_flooding_the_link_ends_the_session() -> None:
+    """More than MAX_HEALER_MESSAGES_PER_MINUTE messages in a minute end the
+    session; the same number spread over minutes doesn't."""
+    clock = [0.0]
+    limit = _link.MAX_HEALER_MESSAGES_PER_MINUTE
+
+    def run(step: float, n: int) -> None:
+        link = link_for(clock=lambda: clock[0])
+        beat = pb.HealerMessage(heartbeat=pb.Heartbeat())
+
+        class Call:
+            sent = 0
+
+            async def recv_message(self) -> pb.HealerMessage | None:
+                self.sent += 1
+                clock[0] += step
+                return beat if self.sent <= n else None
+
+        asyncio.run(link._read(Call(), asyncio.Queue(), set(), "s-1"))  # type: ignore[arg-type]
+
+    run(60 / limit, 3 * limit)  # within the rate: fine
+    with pytest.raises(_link._FloodedError):
+        run(0, limit + 1)
+
+
+def test_after_a_flood_the_link_waits_the_longest_backoff() -> None:
+    link = link_for(min_backoff=0.5, max_backoff=30)
+    assert link._retry("flooded", 0.5) == (30, 1.0)
+    assert link._retry("refused", 0.5) == (30, 1.0)
+    assert link._retry("failed", 0.5) == (0.5, 1.0)
