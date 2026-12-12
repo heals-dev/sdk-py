@@ -131,7 +131,8 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   an applied step back here when its remedy can be undone and the kill
   switch is off: the healer marks the step unknown and freezes the patient
   for a person to look at, and without the undo_ref it can't roll back
-  itself. A result whose send failed may have reached the healer: it is
+  itself. Several left behind by one session are rolled back newest first,
+  so an older step's effect can't come back. A result whose send failed may have reached the healer: it is
   logged, not rolled back. So is a result that was sent but not yet
   confirmed when its session ended: a send is complete once the transport
   has it, not the healer, and the healer's answer to the next heartbeat is

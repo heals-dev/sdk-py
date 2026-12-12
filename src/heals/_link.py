@@ -197,7 +197,7 @@ class Link:
         remedies: Callable[[], Sequence[pb.RemedyDescriptor]] = list,
         treat: Callable[[pb.SignedEnvelope, str, Callable[[], bool]], pb.TreatmentResult]
         | None = None,
-        undelivered: Callable[[pb.TreatmentResult], None] | None = None,
+        undelivered: Callable[[list[pb.TreatmentResult]], None] | None = None,
         max_buffer: int = 1000,
         flush_every: float = 0.5,
         min_backoff: float = 0.5,
@@ -409,11 +409,15 @@ class Link:
                     pb.Outcome.Name(r.outcome),
                     r.undo_ref,
                 )
-            # Results queued but never sent can't reach the healer now.
+            # Results queued but never sent can't reach the healer now: all
+            # handed on in one call, so they are rolled back newest first.
+            lost = []
             while not out.empty():
                 msg = out.get_nowait()
                 if msg.WhichOneof("body") == "treatment_result":
-                    self._lost_soon(msg.treatment_result)
+                    lost.append(msg.treatment_result)
+            if lost:
+                self._lost_soon(lost)
 
     async def _send(
         self,
@@ -542,7 +546,7 @@ class Link:
                     log.warning("heals: treatment failed: %s", quoted(err))
                     result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
                 if not self._hand_over(loop, self._deliver(result, session, out, treatments)):
-                    self._lost(result)
+                    self._lost([result])
             finally:
                 self._release()
 
@@ -584,39 +588,45 @@ class Link:
             except concurrent.futures.CancelledError, asyncio.CancelledError:
                 return False
 
-    def _lost(self, result: pb.TreatmentResult) -> None:
-        """A result that never went out on its session: logged, and an
-        applied step handed on to be rolled back here."""
-        if result.outcome == pb.OUTCOME_REJECTED:
-            log.debug("heals: refusal not delivered: its session ended")
-            return
-        log.warning(
-            "heals: treatment result not delivered: its session ended: "
-            "treatment %s step %d %s undo_ref %s",
-            quoted(result.treatment_id),
-            result.step_index,
-            pb.Outcome.Name(result.outcome),
-            result.undo_ref,
-        )
-        if result.outcome == pb.OUTCOME_APPLIED and self._undelivered is not None:
-            self._undelivered(result)
+    def _lost(self, results: list[pb.TreatmentResult]) -> None:
+        """Results that never went out on their session: logged, and the
+        applied steps handed on together, to be rolled back here."""
+        applied = []
+        for result in results:
+            if result.outcome == pb.OUTCOME_REJECTED:
+                log.debug("heals: refusal not delivered: its session ended")
+                continue
+            log.warning(
+                "heals: treatment result not delivered: its session ended: "
+                "treatment %s step %d %s undo_ref %s",
+                quoted(result.treatment_id),
+                result.step_index,
+                pb.Outcome.Name(result.outcome),
+                result.undo_ref,
+            )
+            if result.outcome == pb.OUTCOME_APPLIED:
+                applied.append(result)
+        if applied and self._undelivered is not None:
+            self._undelivered(applied)
 
-    def _lost_soon(self, result: pb.TreatmentResult) -> None:
-        """_lost off the event loop: a rollback may take its deadline."""
-        if result.outcome != pb.OUTCOME_APPLIED:
-            self._lost(result)  # only logged: nothing to roll back
+    def _lost_soon(self, results: list[pb.TreatmentResult]) -> None:
+        """_lost off the event loop, in one thread: a rollback may take its
+        deadline."""
+        if all(r.outcome != pb.OUTCOME_APPLIED for r in results):
+            self._lost(results)  # only logged: nothing to roll back
             return
         try:
             threading.Thread(
-                target=self._lost, args=(result,), daemon=True, name="heals-undelivered"
+                target=self._lost, args=(results,), daemon=True, name="heals-undelivered"
             ).start()
         except Exception as err:  # noqa: BLE001 - at the thread limit: logged at least
-            log.warning(
-                "heals: treatment result not delivered: treatment %s undo_ref %s (%s)",
-                quoted(result.treatment_id),
-                result.undo_ref,
-                quoted(err),
-            )
+            for result in results:
+                log.warning(
+                    "heals: treatment result not delivered: treatment %s undo_ref %s (%s)",
+                    quoted(result.treatment_id),
+                    result.undo_ref,
+                    quoted(err),
+                )
 
     def _treat_one(self, envelope: pb.SignedEnvelope, session: str) -> pb.TreatmentResult:
         if self._treat is None:

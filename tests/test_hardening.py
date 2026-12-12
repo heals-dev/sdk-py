@@ -95,7 +95,7 @@ def test_a_result_finished_after_its_session_ended_is_handed_on() -> None:
         after.wait(5)
         return pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_APPLIED, undo_ref="u1")
 
-    link = link_for(treat=treat, undelivered=lost.append)
+    link = link_for(treat=treat, undelivered=lost.extend)
     request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
 
     class Call:
@@ -130,7 +130,7 @@ def test_a_result_queued_but_not_sent_when_its_session_ends_is_handed_on() -> No
     def treat(_envelope: pb.SignedEnvelope, _session: str, _live: Any) -> pb.TreatmentResult:
         return pb.TreatmentResult(treatment_id="t1", outcome=pb.OUTCOME_APPLIED, undo_ref="u2")
 
-    link = link_for(treat=treat, undelivered=lost.append, flush_every=60)
+    link = link_for(treat=treat, undelivered=lost.extend, flush_every=60)
     request = pb.HealerMessage(treatment=pb.TreatmentRequest(envelope=pb.SignedEnvelope()))
     out: asyncio.Queue[pb.ProbeMessage] = asyncio.Queue()
 
@@ -182,7 +182,7 @@ def test_an_undelivered_step_is_not_rolled_back_with_the_kill_switch_on(signer) 
 
 def test_a_result_whose_send_failed_is_logged_not_rolled_back(caplog) -> None:
     lost: list[pb.TreatmentResult] = []
-    link = link_for(undelivered=lost.append)
+    link = link_for(undelivered=lost.extend)
 
     class Broken:
         async def send_message(self, _msg: pb.ProbeMessage) -> None:
@@ -625,3 +625,25 @@ def test_buffered_and_pending_signals_are_kept_encoded() -> None:
     # Resent after a reconnect, decoded again from the encoding.
     asyncio.run(link._resend_pending(out))
     assert out.get_nowait().signals == sent
+
+
+def test_undelivered_steps_are_rolled_back_newest_first(signer) -> None:
+    """Two applies of the same state, both undelivered: each undo restores
+    what its apply found, so only newest-first ends in the original state,
+    whatever order they are handed on in."""
+    state = ["original"]
+
+    def apply(params: heals.Params) -> str:
+        before, state[0] = state[0], params["to"]
+        return before
+
+    def rollback(before: str) -> None:
+        state[0] = before
+
+    setter = heals.Remedy(name="set", description="d", apply=apply, rollback=rollback)
+    ex = executor(signer, {"set": setter})
+    a = ex.handle(signer.sign(remedy="set", params={"to": "a"}), "s-1")
+    b = ex.handle(signer.sign(remedy="set", params={"to": "b"}), "s-1")
+    assert state[0] == "b"
+    ex.undelivered_many([a, b])  # handed on oldest first
+    assert state[0] == "original"

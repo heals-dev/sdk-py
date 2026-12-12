@@ -42,7 +42,7 @@ import logging
 import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -80,6 +80,7 @@ class _Undo:
     remedy: str
     undo: Any
     at: datetime
+    seq: int = 0  # the order of the applies: the highest is the newest
 
 
 class Executor:
@@ -127,6 +128,7 @@ class Executor:
         self._refused = 0
         # Oldest first (insertion order), bounded by count and age.
         self._undo: dict[str, _Undo] = {}
+        self._seq = 0
         self._max_undo = max_undo if max_undo > 0 else MAX_UNDO
         self._undo_ttl = undo_ttl if undo_ttl > timedelta(0) else UNDO_TTL
         self._max_overrunning = max_overrunning if max_overrunning > 0 else 4
@@ -244,33 +246,45 @@ class Executor:
         """A step applied here whose result never reached the healer: rolled
         back now, when its remedy can be undone and the kill switch is off.
         The healer can't: it never learned the undo_ref."""
-        if result.outcome != pb.OUTCOME_APPLIED or not result.undo_ref:
+        self.undelivered_many([result])
+
+    def undelivered_many(self, results: Sequence[pb.TreatmentResult]) -> None:
+        """Several undelivered results (those a session left behind), rolled
+        back as undelivered does, newest apply first and under one hold of
+        the lock: each undo restores the state its apply found, so undoing
+        an older step first would let a newer undo bring its effect back."""
+        refs = [r.undo_ref for r in results if r.outcome == pb.OUTCOME_APPLIED and r.undo_ref]
+        if not refs:
             return
         with self._lock:
-            kept = self._undo.get(result.undo_ref)
-            remedy = self._remedies.get(kept.remedy) if kept else None
-            if kept is None or remedy is None or remedy.rollback is None:
-                log.warning("heals: undo_ref %s can't be rolled back here", result.undo_ref)
-                return
-            if remedy.reversibility == Reversibility.FORWARD_ONLY:
-                log.warning("heals: undo_ref %s is forward only; not rolled back", result.undo_ref)
-                return
-            if self._kill.is_set():
-                log.warning("heals: undo_ref %s not rolled back: kill switch on", result.undo_ref)
-                return
-            rollback, undo_value = remedy.rollback, kept.undo
-            del self._undo[result.undo_ref]
-            try:
-                err, _ = self._deadline(lambda left: self._call(rollback, undo_value, left))
-            except _StartError as failed:
-                self._undo[result.undo_ref] = kept
-                err = str(failed)
-            if err is None:
-                log.warning("heals: undo_ref %s rolled back locally", result.undo_ref)
-            else:
-                log.warning(
-                    "heals: undo_ref %s: local rollback failed: %s", result.undo_ref, quoted(err)
-                )
+            refs.sort(key=lambda ref: self._undo[ref].seq if ref in self._undo else 0, reverse=True)
+            for ref in refs:
+                self._roll_back_here(ref)
+
+    def _roll_back_here(self, ref: str) -> None:
+        """The local rollback of an undelivered step. Under the lock."""
+        kept = self._undo.get(ref)
+        remedy = self._remedies.get(kept.remedy) if kept else None
+        if kept is None or remedy is None or remedy.rollback is None:
+            log.warning("heals: undo_ref %s can't be rolled back here", ref)
+            return
+        if remedy.reversibility == Reversibility.FORWARD_ONLY:
+            log.warning("heals: undo_ref %s is forward only; not rolled back", ref)
+            return
+        if self._kill.is_set():
+            log.warning("heals: undo_ref %s not rolled back: kill switch on", ref)
+            return
+        rollback, undo_value = remedy.rollback, kept.undo
+        del self._undo[ref]
+        try:
+            err, _ = self._deadline(lambda left: self._call(rollback, undo_value, left))
+        except _StartError as failed:
+            self._undo[ref] = kept
+            err = str(failed)
+        if err is None:
+            log.warning("heals: undo_ref %s rolled back locally", ref)
+        else:
+            log.warning("heals: undo_ref %s: local rollback failed: %s", ref, quoted(err))
 
     def _validate(self, step: pb.TreatmentStep, params: Params) -> None:
         remedy = self._remedies[step.remedy]
@@ -328,7 +342,10 @@ class Executor:
                 ref = secrets.token_hex(16)
                 while len(self._undo) >= self._max_undo:
                     del self._undo[next(iter(self._undo))]
-                self._undo[ref] = _Undo(remedy=step.remedy, undo=undo, at=self._now())
+                self._seq += 1
+                self._undo[ref] = _Undo(
+                    remedy=step.remedy, undo=undo, at=self._now(), seq=self._seq
+                )
                 result.outcome, result.undo_ref = pb.OUTCOME_APPLIED, ref
             else:
                 result.outcome, result.detail = pb.OUTCOME_FAILED, err

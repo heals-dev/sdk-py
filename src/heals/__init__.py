@@ -297,10 +297,10 @@ class Probe:
         with self._lock:
             return [self._remedies[n].descriptor() for n in sorted(self._remedies)]
 
-    def _undelivered(self, result: pb.TreatmentResult) -> None:
+    def _undelivered(self, results: list[pb.TreatmentResult]) -> None:
         executor = self._executor
         if executor is not None:
-            executor.undelivered(result)
+            executor.undelivered_many(results)
 
     def _treat(
         self, envelope: pb.SignedEnvelope, session: str, live: Callable[[], bool]
