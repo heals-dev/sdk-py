@@ -1017,7 +1017,7 @@ def test_an_undelivered_step_is_not_rolled_back_over_a_newer_apply(signer, caplo
     with caplog.at_level(logging.WARNING, "heals"):
         ex.undelivered_many([a1, a2])
     assert state[0] == "b"  # a2 undone; a1 left under b
-    assert "a newer step has applied since" in caplog.text
+    assert "a newer step has applied or been rolled back since" in caplog.text
     # Once the healer rolls b back, nothing newer stands over a1.
     back = ex.handle(
         signer.sign(remedy="set", action=pb.ACTION_ROLLBACK, undo_ref=b.undo_ref, session_id="s-2"),
@@ -1149,7 +1149,7 @@ def test_an_overrun_that_lands_before_its_undelivered_call_is_not_newest(signer,
     slow, ex = overrun_then_newer(signer, caplog, undelivered_first=False)
     with ex._lock:
         assert slow == [1]
-    assert "a newer step has applied since" in caplog.text
+    assert "a newer step has applied or been rolled back since" in caplog.text
 
 
 def test_an_undelivered_step_is_not_rolled_back_under_a_newer_overrun(signer) -> None:
@@ -1181,6 +1181,75 @@ def test_an_undelivered_step_is_not_rolled_back_under_a_newer_overrun(signer) ->
     wait_until(lambda: not ex._late)
     with ex._lock:
         assert state[0] == "x"
+
+
+def gated_setter() -> tuple[list[str], dict[str, threading.Event], heals.Remedy]:
+    """A remedy "set" that reads the state, waits for the event of its
+    value if there is one, then sets it; its undo is the value it read."""
+    state = ["original"]
+    gates: dict[str, threading.Event] = {}
+
+    def apply(params: heals.Params) -> str:
+        before = state[0]
+        if params["to"] in gates:
+            gates[params["to"]].wait(5)
+        state[0] = params["to"]
+        return before
+
+    def rollback(before: str) -> None:
+        state[0] = before
+
+    return state, gates, heals.Remedy(name="set", description="d", apply=apply, rollback=rollback)
+
+
+def test_a_late_undelivered_step_is_not_rolled_back_under_a_newer_overrun(signer) -> None:
+    """The audit's case (run 23, sdk-rs F-5ff6a74d11): A and B both overrun,
+    with nothing kept between them. A, undelivered, lands while B still
+    runs: it is not rolled back under B; its undo is kept."""
+    state, gates, setter = gated_setter()
+    gates["a"], gates["b"] = threading.Event(), threading.Event()
+    ex = executor(signer, {"set": setter}, timeout=0.1)
+    a = ex.handle(signer.sign(remedy="set", params={"to": "a"}), "s-1")
+    b = ex.handle(signer.sign(remedy="set", params={"to": "b"}), "s-1")
+    assert a.outcome == b.outcome == pb.OUTCOME_FAILED
+    ex.undelivered_many([a])
+    gates["a"].set()
+    wait_until(lambda: a.undo_ref in ex._undo or len(ex._late) < 2)
+    with ex._lock:
+        assert state[0] == "a", "A was undone under B"
+        assert a.undo_ref in ex._undo
+    gates["b"].set()
+    wait_until(lambda: not ex._late)
+
+
+def test_an_undelivered_step_is_not_rolled_back_after_an_older_one_was(signer) -> None:
+    """The audit's case (run 23, sdk-rs X-4481b25e05): the healer rolls back
+    an older step X after A applied; A, undelivered, is then not rolled back
+    here, which would bring X's effect back. The same for a step that
+    overran and lands after such a rollback."""
+    state, gates, setter = gated_setter()
+    ex = executor(signer, {"set": setter}, timeout=0.1)
+
+    def roll_back(ref: str) -> None:
+        env = signer.sign(remedy="set", action=pb.ACTION_ROLLBACK, undo_ref=ref)
+        assert ex.handle(env, "s-1").outcome == pb.OUTCOME_ROLLED_BACK
+
+    x = ex.handle(signer.sign(remedy="set", params={"to": "x"}), "s-1")
+    a = ex.handle(signer.sign(remedy="set", params={"to": "a"}), "s-1")
+    roll_back(x.undo_ref)
+    assert state[0] == "original"
+    ex.undelivered_many([a])
+    assert state[0] == "original", "X's effect came back"
+    y = ex.handle(signer.sign(remedy="set", params={"to": "y"}), "s-1")
+    gates["late"] = threading.Event()
+    late = ex.handle(signer.sign(remedy="set", params={"to": "late"}), "s-1")
+    assert late.outcome == pb.OUTCOME_FAILED
+    ex.undelivered_many([late])
+    roll_back(y.undo_ref)
+    gates["late"].set()
+    wait_until(lambda: not ex._late)
+    with ex._lock:
+        assert state[0] == "late", "Y's effect came back"
 
 
 def test_an_undelivered_step_is_not_rolled_back_under_one_that_stays(signer) -> None:

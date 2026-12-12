@@ -94,14 +94,14 @@ class _Undo:
     remedy: str
     undo: Any
     at: float  # when it was kept, monotonic
-    seq: int = 0  # the order of the applies: the highest is the newest
+    seq: int = 0  # the order of the changes (see Executor._seq): highest is newest
 
 
 @dataclass
 class _Late:
     """A sync remedy that overran and may still complete."""
 
-    start: int  # the apply seq when it started: those above ran after it
+    start: int  # its own seq, taken as it overran: changes above came after it
     undelivered: bool = False  # its result never went out: undone as it lands
 
 
@@ -168,11 +168,15 @@ class Executor:
         self._refused = 0
         # Oldest first (insertion order), bounded by count and age.
         self._undo: dict[str, _Undo] = {}
+        # Counts the changes made here: each apply kept or overrun takes the
+        # next (its undo's seq, or its _Late start), and each rollback the
+        # healer asked for takes one too. An undo is run here only on a state
+        # no change has touched since its apply.
         self._seq = 0
         # Sync remedies that overran and may still complete, by undo ref:
         # once their (FAILED) result was undelivered, the undo is rolled back
-        # here as it lands instead of kept, unless another step applied
-        # after it started.
+        # here as it lands instead of kept, unless anything changed after it
+        # started.
         self._late: dict[str, _Late] = {}
         self._max_undo = max_undo if max_undo > 0 else MAX_UNDO
         self._undo_ttl = undo_ttl if undo_ttl > timedelta(0) else UNDO_TTL
@@ -309,7 +313,8 @@ class Executor:
         One is not rolled back (it is logged) once a step from outside the
         batch has applied after it, such as one from the next session that
         ran first, or one that started after it overran and may still
-        complete: its undo would overwrite that step's effect. Nor is one
+        complete, or the healer has rolled back another step since: its
+        undo would overwrite that change. Nor is one
         older than a step of the batch that wasn't rolled back (forward
         only, or its rollback failed): that step's effect stays. The healer
         marks an undelivered step unknown and freezes the patient."""
@@ -338,7 +343,8 @@ class Executor:
                     )
                 elif kept is not None and self._newer_apply(kept.seq, ours):
                     log.warning(
-                        "heals: undo_ref %s not rolled back here: a newer step has applied since",
+                        "heals: undo_ref %s not rolled back here: a newer step has applied "
+                        "or been rolled back since",
                         ref,
                     )
                     stays = True
@@ -428,6 +434,9 @@ class Executor:
                 kept = self._undo.pop(ref)
                 try:
                     err, _ = self._deadline(lambda left: self._call(rollback, kept.undo, left))
+                    # A change too: an older step undone under a newer one
+                    # changes the state the newer one's undo would restore.
+                    self._seq += 1
                 except _StartError as failed:
                     # It never started: the undo stays for another try.
                     self._undo[ref] = kept
@@ -442,7 +451,6 @@ class Executor:
             # kept under it (see _keep_late), so it can still be rolled back.
             ref = secrets.token_hex(16)
             name = step.remedy
-            start = self._seq  # applies kept after this ran after it
             try:
                 err, undo = self._deadline(
                     lambda left: self._call(remedy.apply, params, left),
@@ -457,7 +465,10 @@ class Executor:
                 self._keep(ref, name, undo)
                 result.outcome, result.undo_ref = pb.OUTCOME_APPLIED, ref
             elif err == _OVERRAN:
-                self._late[ref] = _Late(start)
+                # Its own seq: another apply that overruns after it, with
+                # nothing kept between, is still newer.
+                self._seq += 1
+                self._late[ref] = _Late(self._seq)
                 result.outcome, result.undo_ref = pb.OUTCOME_FAILED, ref
                 result.detail = (
                     f"overran deadline; if it still completes, undo_ref {ref} rolls it back"
@@ -467,13 +478,16 @@ class Executor:
         result.duration_ms = int((time.monotonic() - started) * 1000)
         return result
 
-    def _keep(self, ref: str, remedy: str, undo: Any) -> None:
-        """Keeps an undo under ref, forgetting the oldest past max_undo.
-        Under the lock."""
+    def _keep(self, ref: str, remedy: str, undo: Any, seq: int | None = None) -> None:
+        """Keeps an undo under ref, forgetting the oldest past max_undo: the
+        newest change, or under seq (an apply that overran). Under the
+        lock."""
         while len(self._undo) >= self._max_undo:
             del self._undo[min(self._undo, key=lambda r: self._undo[r].seq)]
-        self._seq += 1
-        self._undo[ref] = _Undo(remedy=remedy, undo=undo, at=self._monotonic(), seq=self._seq)
+        if seq is None:
+            self._seq += 1
+            seq = self._seq
+        self._undo[ref] = _Undo(remedy=remedy, undo=undo, at=self._monotonic(), seq=seq)
 
     def _keep_late(self, ref: str, remedy: str, undo: Any) -> None:
         """A remedy reported FAILED for overrunning has completed after all:
@@ -481,18 +495,19 @@ class Executor:
         roll it back; or, when that result was undelivered, it is rolled back
         here at once.
 
-        Unless another step applied after it started: then the undo is kept
-        in the order the apply started, older than that step (so
-        undelivered_many sees a newer apply over it too), and never rolled
-        back here, which would overwrite that step's effect."""
+        Unless anything changed after it started (another step applied or
+        overran, or the healer rolled one back): the undo is kept in the
+        order the apply started, older than those changes (so
+        undelivered_many sees them as newer too), and never rolled back
+        here, which would overwrite them."""
         with self._lock:
             late = self._late.pop(ref, None)
-            self._keep(ref, remedy, undo)
-            if late is not None and self._seq - 1 != late.start:
-                self._undo[ref].seq = late.start
+            self._keep(ref, remedy, undo, None if late is None else late.start)
+            if late is not None and self._seq != late.start:
                 log.warning(
                     "heals: remedy %s completed after its deadline, after a newer step "
-                    "applied; its undo is kept as undo_ref %s, not rolled back here",
+                    "applied or was rolled back; its undo is kept as undo_ref %s, "
+                    "not rolled back here",
                     quoted(remedy),
                     ref,
                 )

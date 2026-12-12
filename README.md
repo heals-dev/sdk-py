@@ -179,8 +179,9 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   itself. Several left behind by one session are rolled back newest first,
   so an older step's effect can't come back, and none is rolled back once
   a step from outside them (say, from the next session) has applied after
-  it, or one started after it overran and may still complete: its undo
-  would overwrite that step's effect. Nor is one older than a step left
+  it, or one started after it overran and may still complete, or the
+  healer has rolled back another step since: its undo would overwrite that
+  change. Nor is one older than a step left
   behind with it that couldn't be rolled back (forward only, or its
   rollback failed). A result whose send failed may have reached the healer: it is
   logged, not rolled back. So is a result that was sent but not yet
@@ -214,9 +215,9 @@ Without `healer_keys` the probe reports signals but runs nothing.
   but the thread runs until the remedy returns. The failure carries an
   undo_ref: if the remedy still completes, its undo is kept under it, so the
   healer can roll it back (or, when that result never reached the healer, it
-  is rolled back here as it lands, unless another step applied after it
-  started: then it is kept and logged, since its undo would overwrite that
-  step's effect). While four such threads are
+  is rolled back here as it lands, unless another step applied or overran,
+  or the healer rolled one back, after it started: then it is kept and
+  logged, since its undo would overwrite that change). While four such threads are
   still running, further remedies fail without starting.
 - **Pending batches live in memory**, so a restart of the service loses those
   not yet acknowledged.
