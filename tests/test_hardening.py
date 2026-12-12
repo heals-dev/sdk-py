@@ -787,6 +787,28 @@ def test_a_log_handler_that_reports_signals_cant_deadlock_a_give_up() -> None:
     assert link.stats().buffered >= 2  # the handler's signals
 
 
+def test_a_flood_of_one_signal_pushes_out_its_own_repeats_not_other_signals() -> None:
+    """When the buffer is full the oldest signal of the fingerprint with the
+    most buffered goes, so a critical signal outlives a flood of another."""
+    link = link_for(max_buffer=10)
+    link.enqueue(pb.Signal(id="crit", fingerprint="db-down", severity=pb.SEVERITY_CRITICAL))
+    for i in range(100):
+        link.enqueue(pb.Signal(id=f"n{i}", fingerprint="noisy"))
+    ids = [pb.Signal.FromString(b).id for b in link._buf]
+    assert ids == ["crit"] + [f"n{i}" for i in range(91, 100)]
+    assert link.stats().dropped == 91
+    # Tied (one each): the oldest overall goes, as before.
+    link = link_for(max_buffer=3)
+    for fp in "abcd":
+        link.enqueue(pb.Signal(id=fp, fingerprint=fp))
+    assert [pb.Signal.FromString(b).id for b in link._buf] == ["b", "c", "d"]
+    # Taking a batch keeps the counts in step with the buffer.
+    batch, taken = link._take(2)
+    assert (len(batch), taken) == (2, 2)
+    assert link._per_fp == {"d": 1}
+    assert link._fps == ["d"]
+
+
 def test_buffered_and_pending_signals_are_kept_encoded() -> None:
     """Compact data (a long list of booleans) takes many times its encoded
     size once decoded: the buffer and pending batches keep the encoding, so
