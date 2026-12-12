@@ -3,9 +3,11 @@
 Each remedy has a deadline (Config.remedy_timeout). A remedy is never started
 once its deadline has passed. An async remedy is cancelled at its deadline. A
 sync remedy can't be: Python can't stop a running thread, so one that
-overruns is reported FAILED "deadline exceeded" and keeps its thread until it
-returns. At most ``max_overrunning`` such threads are left behind; while that
-many are still running, further remedies fail without starting. Prefer async
+overruns is reported FAILED, with an undo_ref, and keeps its thread until it
+returns; if it still completes, its undo is kept under that ref (or rolled
+back here at once when that result was undelivered). At most
+``max_overrunning`` such threads are left behind; while that many are still
+running, further remedies fail without starting. Prefer async
 remedies for anything that might hang. A remedy's ``validate`` runs the same
 way, within the deadline. The kill switch has no lock to wait for, so it can
 be set while a step runs. An undo is used up when its rollback starts.
@@ -81,6 +83,7 @@ class _StartError(Exception):
 
 
 _NOT_STARTED = "deadline exceeded before the remedy started"
+_OVERRAN = "overran deadline"
 
 
 @dataclass
@@ -137,6 +140,10 @@ class Executor:
         # Oldest first (insertion order), bounded by count and age.
         self._undo: dict[str, _Undo] = {}
         self._seq = 0
+        # Undo refs of sync remedies that overran and may still complete:
+        # True once their (FAILED) result was undelivered, so the undo is
+        # rolled back here as it lands instead of kept.
+        self._late: dict[str, bool] = {}
         self._max_undo = max_undo if max_undo > 0 else MAX_UNDO
         self._undo_ttl = undo_ttl if undo_ttl > timedelta(0) else UNDO_TTL
         self._max_overrunning = max_overrunning if max_overrunning > 0 else 4
@@ -267,9 +274,19 @@ class Executor:
         the lock: each undo restores the state its apply found, so undoing
         an older step first would let a newer undo bring its effect back."""
         refs = [r.undo_ref for r in results if r.outcome == pb.OUTCOME_APPLIED and r.undo_ref]
-        if not refs:
+        overran = [r.undo_ref for r in results if r.outcome == pb.OUTCOME_FAILED and r.undo_ref]
+        if not refs and not overran:
             return
         with self._lock:
+            for ref in overran:
+                if ref in self._late:
+                    # Still running: rolled back here if it completes.
+                    self._late[ref] = True
+                    log.warning(
+                        "heals: undelivered step overran; rolled back if it completes: %s", ref
+                    )
+                elif ref in self._undo:
+                    refs.append(ref)  # it completed meanwhile
             refs.sort(key=lambda ref: self._undo[ref].seq if ref in self._undo else 0, reverse=True)
             for ref in refs:
                 self._roll_back_here(ref)
@@ -347,27 +364,67 @@ class Executor:
                 else:
                     result.outcome, result.detail = pb.OUTCOME_FAILED, err
         else:
+            # The undo ref is chosen up front: a sync remedy that overruns is
+            # reported FAILED with it, and if it still completes, its undo is
+            # kept under it (see _keep_late), so it can still be rolled back.
+            ref = secrets.token_hex(16)
+            name = step.remedy
             try:
-                err, undo = self._deadline(lambda left: self._call(remedy.apply, params, left))
+                err, undo = self._deadline(
+                    lambda left: self._call(remedy.apply, params, left),
+                    # A coroutine is cancelled at its deadline: it can't land.
+                    late=None
+                    if inspect.iscoroutinefunction(remedy.apply)
+                    else lambda u: self._keep_late(ref, name, u),
+                )
             except _StartError as failed:
                 err, undo = str(failed), None
             if err is None:
-                ref = secrets.token_hex(16)
-                while len(self._undo) >= self._max_undo:
-                    del self._undo[next(iter(self._undo))]
-                self._seq += 1
-                self._undo[ref] = _Undo(
-                    remedy=step.remedy, undo=undo, at=self._now(), seq=self._seq
-                )
+                self._keep(ref, name, undo)
                 result.outcome, result.undo_ref = pb.OUTCOME_APPLIED, ref
+            elif err == _OVERRAN:
+                self._late[ref] = False
+                result.outcome, result.undo_ref = pb.OUTCOME_FAILED, ref
+                result.detail = (
+                    f"overran deadline; if it still completes, undo_ref {ref} rolls it back"
+                )
             else:
                 result.outcome, result.detail = pb.OUTCOME_FAILED, err
         result.duration_ms = int((time.monotonic() - started) * 1000)
         return result
 
-    def _deadline(self, fn: Callable[[float], Any]) -> tuple[str | None, Any]:
+    def _keep(self, ref: str, remedy: str, undo: Any) -> None:
+        """Keeps an undo under ref, forgetting the oldest past max_undo.
+        Under the lock."""
+        while len(self._undo) >= self._max_undo:
+            del self._undo[min(self._undo, key=lambda r: self._undo[r].seq)]
+        self._seq += 1
+        self._undo[ref] = _Undo(remedy=remedy, undo=undo, at=self._now(), seq=self._seq)
+
+    def _keep_late(self, ref: str, remedy: str, undo: Any) -> None:
+        """A remedy reported FAILED for overrunning has completed after all:
+        its undo is kept under the ref that result carried, so the healer can
+        roll it back; or, when that result was undelivered, it is rolled back
+        here at once."""
+        with self._lock:
+            undelivered = self._late.pop(ref, False)
+            self._keep(ref, remedy, undo)
+            if undelivered:
+                self._roll_back_here(ref)
+                return
+        log.warning(
+            "heals: remedy %s completed after its deadline; its undo is kept as undo_ref %s",
+            quoted(remedy),
+            ref,
+        )
+
+    def _deadline(
+        self, fn: Callable[[float], Any], late: Callable[[Any], None] | None = None
+    ) -> tuple[str | None, Any]:
         """Runs fn(seconds left) in a thread of its own, within the deadline:
-        (error text or None, value). Raises _StartError when fn never started:
+        (error text or None, value). With late, fn that overran (it started,
+        and its thread still runs) is _OVERRAN, and late gets its value if it
+        still returns one. Raises _StartError when fn never started:
         its thread can't be started, earlier remedies still run past their
         deadline, or the deadline passed before the thread got going (then fn
         is never started)."""
@@ -381,7 +438,7 @@ class Executor:
         # Whether fn started, or the caller gave up on it first: decided once,
         # under gate, so a caller that says "never started" is right.
         gate = threading.Lock()
-        state = {"started": False, "abandoned": False}
+        state = {"started": False, "abandoned": False, "done": False, "late": False}
 
         def work() -> None:
             try:
@@ -406,6 +463,11 @@ class Executor:
                 with self._run_lock:
                     self._running -= 1
                 finished.set()
+                with gate:
+                    state["done"] = True
+                    landed = state["late"] and "value" in box
+            if landed and late is not None:
+                late(box["value"])
 
         try:
             _spawn(work)
@@ -418,7 +480,9 @@ class Executor:
                 if not state["started"]:
                     state["abandoned"] = True
                     raise _StartError(_NOT_STARTED)
-            return "deadline exceeded", None
+                if not state["done"]:
+                    state["late"] = True
+                    return (_OVERRAN if late is not None else "deadline exceeded"), None
         if "not_started" in box:
             raise _StartError(_NOT_STARTED)
         if "err" in box:

@@ -604,15 +604,17 @@ class Link:
                 pb.Outcome.Name(result.outcome),
                 result.undo_ref,
             )
-            if result.outcome == pb.OUTCOME_APPLIED:
-                applied.append(result)
+            if result.outcome == pb.OUTCOME_APPLIED or (
+                result.outcome == pb.OUTCOME_FAILED and result.undo_ref
+            ):
+                applied.append(result)  # a FAILED one with a ref overran
         if applied and self._undelivered is not None:
             self._undelivered(applied)
 
     def _lost_soon(self, results: list[pb.TreatmentResult]) -> None:
         """_lost off the event loop, in one thread: a rollback may take its
         deadline."""
-        if all(r.outcome != pb.OUTCOME_APPLIED for r in results):
+        if all(r.outcome != pb.OUTCOME_APPLIED and not r.undo_ref for r in results):
             self._lost(results)  # only logged: nothing to roll back
             return
         try:

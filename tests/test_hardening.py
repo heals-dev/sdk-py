@@ -543,7 +543,7 @@ def test_a_rollback_refused_for_overrunning_remedies_keeps_its_undo(signer) -> N
     )
     ex = executor(signer, {"bump": bump, "hang": hang}, max_overrunning=1, timeout=0.1)
     applied = ex.handle(signer.sign(), "s-1")
-    assert ex.handle(signer.sign(remedy="hang"), "s-1").detail == "deadline exceeded"
+    assert ex.handle(signer.sign(remedy="hang"), "s-1").detail.startswith("overran deadline")
     rollback = signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=applied.undo_ref)
     refused = ex.handle(rollback, "s-1")
     assert refused.detail == "earlier remedies still running past their deadline"
@@ -686,3 +686,49 @@ def test_steps_refused_by_validate_count_towards_the_rate_limit(signer) -> None:
     limited = ex.handle(signer.sign(remedy="picky"), "s-1")
     assert limited.reject_reason == pb.REJECT_REASON_RATE_LIMITED
     assert len(calls) == 3
+
+
+def slow_bump(release: threading.Event) -> tuple[list[int], heals.Remedy]:
+    state = [0]
+
+    def apply(_p: heals.Params) -> int:
+        release.wait(5)
+        state[0] += 1
+        return 1
+
+    def rollback(by: int) -> None:
+        state[0] -= by
+
+    return state, heals.Remedy(name="bump", description="d", apply=apply, rollback=rollback)
+
+
+def test_a_sync_remedy_that_overran_keeps_its_undo_if_it_completes(signer) -> None:
+    release = threading.Event()
+    state, bump = slow_bump(release)
+    ex = executor(signer, {"bump": bump}, timeout=0.1)
+    failed = ex.handle(signer.sign(), "s-1")
+    assert failed.outcome == pb.OUTCOME_FAILED
+    assert failed.undo_ref
+    assert failed.undo_ref in failed.detail
+    release.set()
+    wait_until(lambda: failed.undo_ref in ex._undo)
+    assert state[0] == 1
+    back = ex.handle(signer.sign(action=pb.ACTION_ROLLBACK, undo_ref=failed.undo_ref), "s-1")
+    assert back.outcome == pb.OUTCOME_ROLLED_BACK
+    assert state[0] == 0
+
+
+def test_an_undelivered_overrun_is_rolled_back_as_it_lands(signer) -> None:
+    release = threading.Event()
+    state, bump = slow_bump(release)
+    ex = executor(signer, {"bump": bump}, timeout=0.1)
+    failed = ex.handle(signer.sign(), "s-1")
+    lost: list[pb.TreatmentResult] = []
+    link_for(undelivered=lost.extend)._lost([failed])
+    assert lost == [failed]  # the link hands it on
+    ex.undelivered_many(lost)
+    release.set()
+    wait_until(lambda: not ex._late)
+    with ex._lock:  # the rollback runs under it
+        assert state[0] == 0
+    assert failed.undo_ref not in ex._undo

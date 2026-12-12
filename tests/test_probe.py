@@ -313,7 +313,8 @@ def test_failures_are_reported_and_the_probe_carries_on(signer) -> None:
     boom = ex.handle(signer.sign(remedy="boom"), "s-1")
     assert (boom.outcome, boom.detail) == (pb.OUTCOME_FAILED, "RuntimeError: remedy blew up")
     hang = ex.handle(signer.sign(remedy="hang"), "s-1")
-    assert (hang.outcome, hang.detail) == (pb.OUTCOME_FAILED, "deadline exceeded")
+    assert hang.outcome == pb.OUTCOME_FAILED
+    assert hang.detail.startswith("overran deadline")
     assert ex.handle(signer.sign(), "s-1").outcome == pb.OUTCOME_APPLIED
     assert tally.count == 1
 
@@ -599,7 +600,7 @@ def test_overrunning_sync_remedies_are_bounded(signer) -> None:
         max_overrunning=1,
         per_minute=50,
     )
-    assert ex.handle(signer.sign(remedy="hang"), "s-1").detail == "deadline exceeded"
+    assert ex.handle(signer.sign(remedy="hang"), "s-1").detail.startswith("overran deadline")
     blocked = ex.handle(signer.sign(remedy="hang"), "s-1")
     assert (blocked.outcome, blocked.detail) == (
         pb.OUTCOME_FAILED,

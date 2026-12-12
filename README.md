@@ -163,7 +163,10 @@ Without `healer_keys` the probe reports signals but runs nothing.
 
 - **An overrunning sync remedy keeps its thread.** Python can't stop a running
   thread; the probe reports the remedy as failed at its deadline and moves on,
-  but the thread runs until the remedy returns. While four such threads are
+  but the thread runs until the remedy returns. The failure carries an
+  undo_ref: if the remedy still completes, its undo is kept under it, so the
+  healer can roll it back (or, when that result never reached the healer, it
+  is rolled back here as it lands). While four such threads are
   still running, further remedies fail without starting.
 - **Pending batches live in memory**, so a restart of the service loses those
   not yet acknowledged.
