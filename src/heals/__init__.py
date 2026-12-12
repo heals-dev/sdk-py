@@ -284,7 +284,12 @@ class Probe:
             msg = f"heals: signal data must be JSON-like: {describe(err)}"
             raise HealsError(msg) from err
         at = Timestamp()
-        at.FromDatetime(s.at or datetime.now(UTC))
+        try:
+            at.FromDatetime(s.at or datetime.now(UTC))
+        except OverflowError, ValueError:
+            # Outside years 1 to 9999 in UTC (an aware time at the edge of
+            # datetime's range): what a Timestamp can't hold goes as now.
+            at.FromDatetime(datetime.now(UTC))
         # Protobuf strings must be valid UTF-8: a lone surrogate would make
         # every batch it sits in fail to encode. Bad characters, and NUL,
         # become U+FFFD.

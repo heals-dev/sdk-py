@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -861,6 +861,22 @@ def test_peer_text_is_logged_quoted_and_bounded(serve, started, signer, caplog) 
         assert "\u2028" not in line
         assert "nope\\r\\nWARNING" in line
     assert len(refused) < 500
+
+
+def test_a_signal_time_a_timestamp_cant_hold_goes_as_now() -> None:
+    p = heals.Probe(heals.Config(patient="p", healer="127.0.0.1:1"))
+    before = datetime.now(UTC) - timedelta(seconds=1)
+    for at in (
+        datetime(9999, 12, 31, 23, tzinfo=timezone(timedelta(hours=-5))),
+        datetime(1, 1, 1, 1, tzinfo=timezone(timedelta(hours=5))),
+    ):
+        s = p._wire(heals.Signal(kind="log", source="w", at=at))
+        assert s is not None
+        assert s.time.ToDatetime(tzinfo=UTC) >= before
+    fine = datetime(2020, 1, 2, 3, 4, 5, tzinfo=UTC)
+    s = p._wire(heals.Signal(kind="log", source="w", at=fine))
+    assert s is not None
+    assert s.time.ToDatetime(tzinfo=UTC) == fine
 
 
 def test_non_finite_numbers_in_signal_data_are_sent_as_strings() -> None:
