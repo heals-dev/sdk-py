@@ -291,7 +291,7 @@ class TreatmentRequest(_message.Message):
     def __init__(self, envelope: _Optional[_Union[SignedEnvelope, _Mapping]] = ...) -> None: ...
 
 class TreatmentResult(_message.Message):
-    __slots__ = ("treatment_id", "step_index", "outcome", "reject_reason", "detail", "undo_ref", "duration_ms")
+    __slots__ = ("treatment_id", "step_index", "outcome", "reject_reason", "detail", "undo_ref", "duration_ms", "evidence")
     TREATMENT_ID_FIELD_NUMBER: _ClassVar[int]
     STEP_INDEX_FIELD_NUMBER: _ClassVar[int]
     OUTCOME_FIELD_NUMBER: _ClassVar[int]
@@ -299,6 +299,7 @@ class TreatmentResult(_message.Message):
     DETAIL_FIELD_NUMBER: _ClassVar[int]
     UNDO_REF_FIELD_NUMBER: _ClassVar[int]
     DURATION_MS_FIELD_NUMBER: _ClassVar[int]
+    EVIDENCE_FIELD_NUMBER: _ClassVar[int]
     treatment_id: str
     step_index: int
     outcome: Outcome
@@ -306,7 +307,8 @@ class TreatmentResult(_message.Message):
     detail: str
     undo_ref: str
     duration_ms: int
-    def __init__(self, treatment_id: _Optional[str] = ..., step_index: _Optional[int] = ..., outcome: _Optional[_Union[Outcome, str]] = ..., reject_reason: _Optional[_Union[RejectReason, str]] = ..., detail: _Optional[str] = ..., undo_ref: _Optional[str] = ..., duration_ms: _Optional[int] = ...) -> None: ...
+    evidence: _struct_pb2.Struct
+    def __init__(self, treatment_id: _Optional[str] = ..., step_index: _Optional[int] = ..., outcome: _Optional[_Union[Outcome, str]] = ..., reject_reason: _Optional[_Union[RejectReason, str]] = ..., detail: _Optional[str] = ..., undo_ref: _Optional[str] = ..., duration_ms: _Optional[int] = ..., evidence: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class Query(_message.Message):
     __slots__ = ("query_id", "name", "args")
