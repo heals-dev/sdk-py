@@ -218,6 +218,19 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
 
 Without `healer_keys` the probe reports signals but runs nothing.
 
+**`heals doctor --smoke`.** To let the healer's operator check the whole
+path with a real heal that changes nothing, offer the no-op remedy:
+
+```python
+probe.remedy(heals.smoke_noop())
+```
+
+`smoke_noop` has the descriptor every heals probe gives it (level 0,
+reversible, domain `OPS`, blast radius `PROCESS`), takes no params, and does
+nothing, nor does its undo. The healer proposes it only through its
+built-in `heals/smoke` runbook, which only its own smoke signal triggers
+(`heals doctor --rpc ... --smoke --patient payments`).
+
 ## Known limits
 
 - **An overrunning sync remedy keeps its thread.** Python can't stop a running
@@ -243,7 +256,7 @@ healer and the runbook the healer needs.
 
 | Path | What |
 |---|---|
-| `src/heals/__init__.py` | The public API: `Probe`, `Config`, `Remedy`, `Signal`, the enums, `client_tls` |
+| `src/heals/__init__.py` | The public API: `Probe`, `Config`, `Remedy`, `Signal`, the enums, `client_tls`, `smoke_noop` (`_smoke.py`) |
 | `src/heals/_admission.py` | The admission checks and the healer key files |
 | `src/heals/_link.py` | The probe link: Hello, batches and acknowledgements, heartbeats, reconnects |
 | `src/heals/_logtext.py` | Text from the healer, quoted and bounded for logs |

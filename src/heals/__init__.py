@@ -50,6 +50,7 @@ from . import _admission, _tls
 from ._fingerprint import fingerprint
 from ._link import MAX_SIGNAL_BYTES, PROTOCOL_VERSION, Link
 from ._pb import probe_pb2 as pb
+from ._smoke import smoke_noop
 from ._text import clean, describe
 from ._treat import Executor
 from ._types import BlastRadius, Domain, HealsError, Params, Remedy, Reversibility, Signal
@@ -69,6 +70,7 @@ __all__ = [
     "Status",
     "client_tls",
     "fingerprint",
+    "smoke_noop",
 ]
 
 #: Version of this SDK, sent in Hello.
