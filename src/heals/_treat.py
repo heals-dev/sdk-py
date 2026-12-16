@@ -37,7 +37,9 @@ A step applied whose result never reached the healer (its session ended
 first; see ``undelivered``) is rolled back here, when its remedy can be
 undone and the kill switch is off: the healer takes a result only on the
 session it sent the step on, marks the step unknown and freezes the
-patient, and without the undo_ref it can't roll back itself.
+patient, and without the undo_ref it can't roll back itself. With a healer
+of protocol 1.4 or later the link keeps such a result and sends it again
+after the reconnect instead; only one given up unsent comes here.
 """
 
 from __future__ import annotations

@@ -121,20 +121,22 @@ class ProbeMessage(_message.Message):
     def __init__(self, hello: _Optional[_Union[Hello, _Mapping]] = ..., signals: _Optional[_Union[SignalBatch, _Mapping]] = ..., treatment_result: _Optional[_Union[TreatmentResult, _Mapping]] = ..., query_result: _Optional[_Union[QueryResult, _Mapping]] = ..., heartbeat: _Optional[_Union[Heartbeat, _Mapping]] = ...) -> None: ...
 
 class HealerMessage(_message.Message):
-    __slots__ = ("welcome", "treatment", "query", "heartbeat", "refusal", "batch_ack")
+    __slots__ = ("welcome", "treatment", "query", "heartbeat", "refusal", "batch_ack", "result_ack")
     WELCOME_FIELD_NUMBER: _ClassVar[int]
     TREATMENT_FIELD_NUMBER: _ClassVar[int]
     QUERY_FIELD_NUMBER: _ClassVar[int]
     HEARTBEAT_FIELD_NUMBER: _ClassVar[int]
     REFUSAL_FIELD_NUMBER: _ClassVar[int]
     BATCH_ACK_FIELD_NUMBER: _ClassVar[int]
+    RESULT_ACK_FIELD_NUMBER: _ClassVar[int]
     welcome: Welcome
     treatment: TreatmentRequest
     query: Query
     heartbeat: Heartbeat
     refusal: Refusal
     batch_ack: BatchAck
-    def __init__(self, welcome: _Optional[_Union[Welcome, _Mapping]] = ..., treatment: _Optional[_Union[TreatmentRequest, _Mapping]] = ..., query: _Optional[_Union[Query, _Mapping]] = ..., heartbeat: _Optional[_Union[Heartbeat, _Mapping]] = ..., refusal: _Optional[_Union[Refusal, _Mapping]] = ..., batch_ack: _Optional[_Union[BatchAck, _Mapping]] = ...) -> None: ...
+    result_ack: ResultAck
+    def __init__(self, welcome: _Optional[_Union[Welcome, _Mapping]] = ..., treatment: _Optional[_Union[TreatmentRequest, _Mapping]] = ..., query: _Optional[_Union[Query, _Mapping]] = ..., heartbeat: _Optional[_Union[Heartbeat, _Mapping]] = ..., refusal: _Optional[_Union[Refusal, _Mapping]] = ..., batch_ack: _Optional[_Union[BatchAck, _Mapping]] = ..., result_ack: _Optional[_Union[ResultAck, _Mapping]] = ...) -> None: ...
 
 class Hello(_message.Message):
     __slots__ = ("patient", "probe_kind", "probe_version", "protocol_version", "remedies", "vitals", "queries", "probe_nonce")
@@ -291,7 +293,7 @@ class TreatmentRequest(_message.Message):
     def __init__(self, envelope: _Optional[_Union[SignedEnvelope, _Mapping]] = ...) -> None: ...
 
 class TreatmentResult(_message.Message):
-    __slots__ = ("treatment_id", "step_index", "outcome", "reject_reason", "detail", "undo_ref", "duration_ms", "evidence")
+    __slots__ = ("treatment_id", "step_index", "outcome", "reject_reason", "detail", "undo_ref", "duration_ms", "evidence", "session_id")
     TREATMENT_ID_FIELD_NUMBER: _ClassVar[int]
     STEP_INDEX_FIELD_NUMBER: _ClassVar[int]
     OUTCOME_FIELD_NUMBER: _ClassVar[int]
@@ -300,6 +302,7 @@ class TreatmentResult(_message.Message):
     UNDO_REF_FIELD_NUMBER: _ClassVar[int]
     DURATION_MS_FIELD_NUMBER: _ClassVar[int]
     EVIDENCE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
     treatment_id: str
     step_index: int
     outcome: Outcome
@@ -308,7 +311,16 @@ class TreatmentResult(_message.Message):
     undo_ref: str
     duration_ms: int
     evidence: _struct_pb2.Struct
-    def __init__(self, treatment_id: _Optional[str] = ..., step_index: _Optional[int] = ..., outcome: _Optional[_Union[Outcome, str]] = ..., reject_reason: _Optional[_Union[RejectReason, str]] = ..., detail: _Optional[str] = ..., undo_ref: _Optional[str] = ..., duration_ms: _Optional[int] = ..., evidence: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
+    session_id: str
+    def __init__(self, treatment_id: _Optional[str] = ..., step_index: _Optional[int] = ..., outcome: _Optional[_Union[Outcome, str]] = ..., reject_reason: _Optional[_Union[RejectReason, str]] = ..., detail: _Optional[str] = ..., undo_ref: _Optional[str] = ..., duration_ms: _Optional[int] = ..., evidence: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ..., session_id: _Optional[str] = ...) -> None: ...
+
+class ResultAck(_message.Message):
+    __slots__ = ("treatment_id", "step_index")
+    TREATMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    STEP_INDEX_FIELD_NUMBER: _ClassVar[int]
+    treatment_id: str
+    step_index: int
+    def __init__(self, treatment_id: _Optional[str] = ..., step_index: _Optional[int] = ...) -> None: ...
 
 class Query(_message.Message):
     __slots__ = ("query_id", "name", "args")

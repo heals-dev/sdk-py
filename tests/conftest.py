@@ -42,10 +42,15 @@ class FakeHealer(ProbeLinkBase):
         answers Hello, "huge" sends a message over the probe's receive limit,
     "large" one of 100 KiB, under the old 4 MiB limit but over the 64 KiB one,
     "deaf" welcomes and then never sends anything (not even heartbeats).
-    Every other mode answers each heartbeat, as the healer does."""
+    Every other mode answers each heartbeat, as the healer does.
 
-    def __init__(self, mode: str = "ack") -> None:
+    version is what Welcome announces (but "old" announces nothing); from 1.4
+    every result is acknowledged (ResultAck) while ack_results is set."""
+
+    def __init__(self, mode: str = "ack", version: str = "1.3") -> None:
         self.mode = mode
+        self.version = version
+        self.ack_results = True
         self.got: queue.Queue[pb.ProbeMessage] = queue.Queue()
         self.results: queue.Queue[pb.TreatmentResult] = queue.Queue()
         self._out: asyncio.Queue[pb.HealerMessage | None] | None = None
@@ -82,7 +87,7 @@ class FakeHealer(ProbeLinkBase):
                 return
             if self.mode == "mute":
                 return
-            version = "" if self.mode == "old" else "1.3"
+            version = "" if self.mode == "old" else self.version
             self.session = msg.hello.probe_nonce.hex() + ".s-1"
             if self.mode == "foreign":
                 self.session = "00" * 16 + ".stolen"
@@ -104,6 +109,10 @@ class FakeHealer(ProbeLinkBase):
             out.put_nowait(pb.HealerMessage(batch_ack=ack))
         elif kind == "treatment_result":
             self.results.put(msg.treatment_result)
+            if self.version >= "1.4" and self.mode != "old" and self.ack_results:
+                r = msg.treatment_result
+                ack = pb.ResultAck(treatment_id=r.treatment_id, step_index=r.step_index)
+                out.put_nowait(pb.HealerMessage(result_ack=ack))
         elif kind == "heartbeat" and self.mode != "deaf":
             out.put_nowait(pb.HealerMessage(heartbeat=pb.Heartbeat(at=msg.heartbeat.at)))
 
@@ -169,8 +178,10 @@ class Server:
 def serve():
     servers: list[Server] = []
 
-    def start(mode: str = "ack", port: int = 0, tls: ssl.SSLContext | None = None) -> Server:
-        s = Server(FakeHealer(mode), port, tls)
+    def start(
+        mode: str = "ack", port: int = 0, tls: ssl.SSLContext | None = None, version: str = "1.3"
+    ) -> Server:
+        s = Server(FakeHealer(mode, version), port, tls)
         servers.append(s)
         return s
 

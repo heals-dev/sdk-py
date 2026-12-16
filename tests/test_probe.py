@@ -88,7 +88,7 @@ def test_hello_carries_remedies_and_signals_are_acked(serve, started) -> None:
     hello = s.healer.next("hello").hello
     assert hello.patient == "payments"
     assert hello.probe_kind == "sdk-py"
-    assert hello.protocol_version == "1.3"
+    assert hello.protocol_version == "1.4"
     assert [r.name for r in hello.remedies] == ["bump"]
     assert hello.remedies[0].reversibility == pb.REVERSIBILITY_REVERSIBLE
 

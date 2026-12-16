@@ -66,6 +66,19 @@ reached the healer: it is logged, and not rolled back. So is a result that
 was sent but not yet confirmed when the session ended: a send completes when
 the bytes are handed to the transport, not when the healer has them, and the
 healer's answer to the next heartbeat is what confirms them (_Unconfirmed).
+
+Results after a reconnect: a healer that speaks protocol 1.4 says so in
+Welcome and then acknowledges every result (ResultAck, by treatment_id and
+step_index). Each result carries the session its step came on (session_id).
+With such a healer the link keeps each result it sent, or couldn't send
+because the stream was down, until its ack (_Results), instead of the above:
+after a reconnect, right after Welcome and before any batch, it sends them
+all again, oldest first, unchanged (session_id still names the old session).
+A result that finishes while a later session is up goes out on that one. At
+most MAX_KEPT_RESULTS are kept, none longer than KEPT_RESULT_AGE seconds;
+past either the oldest is given up: logged, and rolled back here if it was
+never sent at all, as above. They live in memory. With an older healer
+nothing is kept, and a Welcome from one gives up what was.
 """
 
 from __future__ import annotations
@@ -101,7 +114,7 @@ from ._treat import rejected
 log = logging.getLogger("heals")
 
 #: The probe protocol version this link speaks.
-PROTOCOL_VERSION = "1.3"
+PROTOCOL_VERSION = "1.4"
 
 #: How long connecting (TCP and TLS) may take.
 CONNECT_TIMEOUT = 10.0
@@ -167,6 +180,10 @@ MAX_HEALER_SETTINGS_PER_FRAME = 16
 MAX_SESSION_AGE = 3600.0
 #: Results sent but not yet confirmed (see _Unconfirmed) kept per session.
 MAX_UNCONFIRMED = 64
+#: The most treatment results kept until the healer acknowledges them (1.4).
+MAX_KEPT_RESULTS = 16
+#: How long a result is kept at most, in seconds since it was first kept (1.4).
+KEPT_RESULT_AGE = 600.0
 
 _Call = Stream[pb.ProbeMessage, pb.HealerMessage]
 
@@ -301,6 +318,111 @@ class _Unconfirmed:
             self.results.popleft()
 
 
+@dataclass
+class _KeptResult:
+    """A result kept until its ack, encoded (so what is sent again is what
+    was sent), with when it was first kept and whether it ever went out."""
+
+    encoded: bytes
+    since: float
+    sent: bool = False
+
+    def result(self) -> pb.TreatmentResult:
+        return pb.TreatmentResult.FromString(self.encoded)
+
+
+class _Results:
+    """Treatment results kept until the healer acknowledges them (protocol
+    1.4), oldest first, by treatment_id and step_index. Only while on: a
+    Welcome from a 1.4 healer turns it on, one from an older healer off,
+    giving up all it held. At most MAX_KEPT_RESULTS, none older than
+    KEPT_RESULT_AGE seconds since first kept (checked as one is kept and
+    before they are sent again); past either the oldest is given up. What is
+    given up is handed back, to be dealt with outside the lock. Safe from
+    any thread."""
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._on = False
+        self._kept: collections.OrderedDict[tuple[str, int], _KeptResult] = (
+            collections.OrderedDict()
+        )
+
+    @property
+    def on(self) -> bool:
+        with self._lock:
+            return self._on
+
+    def start(self) -> None:
+        with self._lock:
+            self._on = True
+
+    def stop(self) -> list[_KeptResult]:
+        """Keeps nothing from now on: everything kept, given up."""
+        with self._lock:
+            self._on = False
+            gone = list(self._kept.values())
+            self._kept.clear()
+            return gone
+
+    def keep(self, result: pb.TreatmentResult) -> tuple[bool, list[_KeptResult]]:
+        """Keeps result until its ack: whether it is kept (False while off),
+        and what was given up for it. A second result for the same step
+        leaves the first kept (the ack names only the step) and counts as
+        kept: it goes out once."""
+        with self._lock:
+            if not self._on:
+                return False, []
+            gone = self._expired()
+            key = (result.treatment_id, result.step_index)
+            if key not in self._kept:
+                self._kept[key] = _KeptResult(result.SerializeToString(), self._clock())
+            while len(self._kept) > MAX_KEPT_RESULTS:
+                gone.append(self._kept.popitem(last=False)[1])
+            return True, gone
+
+    def sent(self, result: pb.TreatmentResult) -> None:
+        """result went out (it may yet be lost)."""
+        with self._lock:
+            kept = self._kept.get((result.treatment_id, result.step_index))
+            if kept is not None:
+                kept.sent = True
+
+    def holds(self, result: pb.TreatmentResult) -> bool:
+        with self._lock:
+            return (result.treatment_id, result.step_index) in self._kept
+
+    def ack(self, ack: pb.ResultAck) -> bool:
+        """Takes a ResultAck: whether it answered a kept result (then
+        forgotten)."""
+        with self._lock:
+            return self._kept.pop((ack.treatment_id, ack.step_index), None) is not None
+
+    def due(self) -> tuple[list[pb.TreatmentResult], list[_KeptResult]]:
+        """What to send again after a reconnect, oldest first, and what was
+        given up for its age."""
+        with self._lock:
+            gone = self._expired()
+            return [k.result() for k in self._kept.values()], gone
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._kept)
+
+    def _expired(self) -> list[_KeptResult]:
+        """Gives up those kept KEPT_RESULT_AGE or longer. Under the lock."""
+        now = self._clock()
+        gone = []
+        while self._kept:
+            key, oldest = next(iter(self._kept.items()))
+            if now - oldest.since < KEPT_RESULT_AGE:
+                break
+            del self._kept[key]
+            gone.append(oldest)
+        return gone
+
+
 class Link:
     """Streams one patient's signals and serves the healer's treatments."""
 
@@ -395,6 +517,12 @@ class Link:
         self._frames_flooded = False
         # The transports of this session's channel (see _channel, _abort).
         self._transports: list[asyncio.Transport] = []
+        # Results kept until the healer acknowledges them (1.4; see _Results),
+        # and the queue and treatments of the session up while they are kept,
+        # for a result that finishes after its own session ended. Only the
+        # link's event loop touches _now.
+        self._results = _Results(clock)
+        self._now: tuple[asyncio.Queue[pb.ProbeMessage], set[asyncio.Task[Any]]] | None = None
 
     def enqueue(self, signal: pb.Signal) -> None:
         """Buffers a signal; when the buffer is full, the oldest signal of the
@@ -560,6 +688,10 @@ class Link:
                 self._set_status("ready", welcome.session_id)
                 with self._lock:
                     self._acks = _acknowledges(welcome.protocol_version)
+                if _keeps_results(welcome.protocol_version):
+                    self._results.start()
+                elif gone := self._results.stop():
+                    self._give_up_results(gone, "the healer no longer acknowledges results")
                 out: asyncio.Queue[pb.ProbeMessage] = _Outbound(self.max_outbound)
                 await self._serve(call, welcome, out)
         except _RefusedError:
@@ -616,8 +748,13 @@ class Link:
         treatments: set[asyncio.Task[Any]] = set()
         unconfirmed = _Unconfirmed()
         leftover = _Leftover()
+        # With a 1.4 healer every result of the session is kept until its ack
+        # (_Results): one not sent, or not confirmed, is not lost.
+        keeps = self._results.on
         with self._lock:
             self._live.add(welcome.session_id)
+        if keeps:
+            self._now = (out, treatments)
         tasks = [
             asyncio.create_task(self._send(call, out, unconfirmed)),
             asyncio.create_task(
@@ -642,28 +779,35 @@ class Link:
         finally:
             with self._lock:
                 self._live.discard(welcome.session_id)
+            if self._now is not None and self._now[0] is out:
+                self._now = None
             for task in (*tasks, *treatments):
                 task.cancel()
             await asyncio.gather(*tasks, *treatments, return_exceptions=True)
-            # Results sent but not confirmed may not have been read: logged,
-            # not rolled back (the healer may have them).
-            for _, r in unconfirmed.results:
-                log.warning(
-                    "heals: treatment result may not have reached the healer: "
-                    "treatment %s step %d %s undo_ref %s",
-                    quoted(r.treatment_id),
-                    r.step_index,
-                    pb.Outcome.Name(r.outcome),
-                    r.undo_ref,
-                )
-            # Results queued but never sent can't reach the healer now: all
-            # handed on in one call, with those of treatments still running
-            # (by the last to finish), so they are rolled back newest first.
+            # With a 1.4 healer they are kept until acknowledged, and sent
+            # again after the reconnect (or given up, and dealt with, by
+            # _Results' bounds): nothing here is lost.
             lost = []
-            while not out.empty():
-                msg = out.get_nowait()
-                if msg.WhichOneof("body") == "treatment_result":
-                    lost.append(msg.treatment_result)
+            if not keeps:
+                # Results sent but not confirmed may not have been read:
+                # logged, not rolled back (the healer may have them).
+                for _, r in unconfirmed.results:
+                    log.warning(
+                        "heals: treatment result may not have reached the healer: "
+                        "treatment %s step %d %s undo_ref %s",
+                        quoted(r.treatment_id),
+                        r.step_index,
+                        pb.Outcome.Name(r.outcome),
+                        r.undo_ref,
+                    )
+                # Results queued but never sent can't reach the healer now:
+                # all handed on in one call, with those of treatments still
+                # running (by the last to finish), so they are rolled back
+                # newest first.
+                while not out.empty():
+                    msg = out.get_nowait()
+                    if msg.WhichOneof("body") == "treatment_result":
+                        lost.append(msg.treatment_result)
             if left := leftover.close(lost):
                 self._lost_soon(left)
 
@@ -703,8 +847,12 @@ class Link:
                     await call.send_message(msg)
                 if unconfirmed is not None:
                     unconfirmed.sent(msg)
-            except BaseException:
                 if msg.WhichOneof("body") == "treatment_result":
+                    self._results.sent(msg.treatment_result)
+            except BaseException:
+                if msg.WhichOneof("body") == "treatment_result" and not self._results.holds(
+                    msg.treatment_result
+                ):
                     r = msg.treatment_result
                     log.warning(
                         "heals: treatment result may not have reached the healer: "
@@ -744,7 +892,10 @@ class Link:
             # An ack that answers a batch the probe sent is not counted (see
             # MAX_HEALER_MESSAGES_PER_MINUTE): a flood of signals must not
             # end an honest healer's session.
-            answered = kind == "batch_ack" and self._ack(msg.batch_ack)
+            # So is one that answers a result kept (1.4): each is answered once.
+            answered = (kind == "batch_ack" and self._ack(msg.batch_ack)) or (
+                kind == "result_ack" and self._results.ack(msg.result_ack)
+            )
             if not answered and not self._counted(messages=1):
                 raise _FloodedError
             if kind == "heartbeat" and unconfirmed is not None:
@@ -762,7 +913,7 @@ class Link:
                             n,
                         )
                     busy = rejected(envelope, None, adm.Reason.RATE_LIMITED)
-                    await out.put(pb.ProbeMessage(treatment_result=busy))
+                    await self._put_result(out, busy, session)
                     continue
                 try:
                     self._start_treatment(envelope, session, out, treatments, leftover)
@@ -770,12 +921,14 @@ class Link:
                     self._release()
                     log.warning("heals: treatment refused: %s", quoted(err))
                     busy = rejected(envelope, None, adm.Reason.RATE_LIMITED)
-                    await out.put(pb.ProbeMessage(treatment_result=busy))
+                    await self._put_result(out, busy, session)
 
     async def _tick(self, welcome: pb.Welcome, out: asyncio.Queue[pb.ProbeMessage]) -> None:
         """Pending batches again, then a flush every flush_every and, on its
         own clock, a heartbeat every heartbeat_seconds: a flush or a resend
-        that takes long (a slow healer) doesn't hold the heartbeats back."""
+        that takes long (a slow healer) doesn't hold the heartbeats back.
+        Kept results (1.4) go again first of all, before any batch."""
+        await self._resend_results(out)
         await self._resend_pending(out)
         await asyncio.gather(
             self._flushes(out, welcome.max_batch_size or 500),
@@ -843,7 +996,8 @@ class Link:
         result is in the outbound queue, or handed on as undelivered: a
         cancelled session can't leak it, and results waiting to go out stay
         bounded. A result that didn't go out is handed on with the rest the
-        session left over (see _Leftover). Raises when the thread can't be
+        session left over (see _Leftover), unless it is kept for the healer
+        to acknowledge (1.4; see _Results). Raises when the thread can't be
         started."""
         loop = asyncio.get_running_loop()
         left_over = leftover
@@ -858,8 +1012,12 @@ class Link:
                 except Exception as err:  # noqa: BLE001 - reported, never raised
                     log.warning("heals: treatment failed: %s", quoted(err))
                     result = rejected(envelope, None, adm.Reason.INVALID_PARAMS)
-                delivered = self._hand_over(loop, self._deliver(result, session, out, treatments))
-                if left := left_over.finish(None if delivered else result):
+                result.session_id = session
+                kept = self._keep_result(result)
+                delivered = self._hand_over(
+                    loop, self._deliver(result, session, out, treatments, kept=kept)
+                )
+                if left := left_over.finish(None if delivered or kept else result):
                     self._lost(left)
             finally:
                 self._release()
@@ -877,11 +1035,16 @@ class Link:
         session: str,
         out: asyncio.Queue[pb.ProbeMessage],
         treatments: set[asyncio.Task[Any]],
+        *,
+        kept: bool = False,
     ) -> bool:
         """Puts a result in its session's outbound queue: False when that
-        session has ended (or ends while it waits)."""
+        session has ended (or ends while it waits). A kept one (1.4) whose
+        session has ended goes in the queue of the session up now, if any."""
         if not self._is_live(session):
-            return False
+            if not kept or self._now is None:
+                return False
+            out, treatments = self._now
         task = asyncio.current_task()
         if task is not None:
             treatments.add(task)
@@ -906,6 +1069,51 @@ class Link:
                     return False
             except concurrent.futures.CancelledError, asyncio.CancelledError:
                 return False
+
+    async def _put_result(
+        self, out: asyncio.Queue[pb.ProbeMessage], result: pb.TreatmentResult, session: str
+    ) -> None:
+        """Queues a result for a step that came on session, kept first when
+        the healer acknowledges results (1.4)."""
+        result.session_id = session
+        self._keep_result(result)
+        await out.put(pb.ProbeMessage(treatment_result=result))
+
+    def _keep_result(self, result: pb.TreatmentResult) -> bool:
+        """Keeps result until its ack, when the healer acknowledges results
+        (1.4): whether it is kept."""
+        kept, gone = self._results.keep(result)
+        if gone:
+            self._give_up_results(gone, "no ack for treatment result")
+        return kept
+
+    async def _resend_results(self, out: asyncio.Queue[pb.ProbeMessage]) -> None:
+        """After Welcome: every kept result again, oldest first, unchanged."""
+        again, gone = self._results.due()
+        if gone:
+            self._give_up_results(gone, "no ack for treatment result")
+        for result in again:
+            await out.put(pb.ProbeMessage(treatment_result=result))
+
+    def _give_up_results(self, gone: list[_KeptResult], why: str) -> None:
+        """Kept results given up: logged; those that never went out are
+        handed on as undelivered (an applied step is rolled back here). Never
+        under a lock."""
+        never_sent = []
+        for kept in gone:
+            r = kept.result()
+            log.warning(
+                "heals: %s; given up: treatment %s step %d %s undo_ref %s",
+                why,
+                quoted(r.treatment_id),
+                r.step_index,
+                pb.Outcome.Name(r.outcome),
+                r.undo_ref,
+            )
+            if not kept.sent:
+                never_sent.append(r)
+        if never_sent:
+            self._lost_soon(never_sent)
 
     def _lost(self, results: list[pb.TreatmentResult]) -> None:
         """Results that never went out on their session: logged, and the
@@ -1348,6 +1556,16 @@ def _acknowledges(version: str) -> bool:
     batches (1.2+; 1.1 healers leave it empty)."""
     major = PROTOCOL_VERSION.split(".", 1)[0]
     return bool(version) and version.startswith(major + ".")
+
+
+def _keeps_results(version: str) -> bool:
+    """A healer that announces 1.4 or later (of our major version) in Welcome
+    acknowledges results, so they are kept until it does."""
+    major = PROTOCOL_VERSION.split(".", 1)[0]
+    parts = version.split(".")
+    if len(parts) < 2 or parts[0] != major or not parts[1].isdigit():
+        return False
+    return int(parts[1]) >= 4
 
 
 def _now() -> Timestamp:
