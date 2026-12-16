@@ -106,7 +106,7 @@ grpclib (gRPC over the standard `ssl` module), protobuf, cryptography.
   a session id, a treatment id) is logged quoted and cut to 200 characters,
   so it can't forge log lines.
 - **Signals are delivered.** Batches carry ids and are kept until the healer
-  acknowledges them (protocol 1.2 and later; this SDK speaks 1.3), then sent again after a reconnect. At most
+  acknowledges them (protocol 1.2 and later; this SDK speaks 1.4), then sent again after a reconnect. At most
   64 batches wait; while that many do, no new batch is sent and signals wait
   in the buffer (where a flood drops its own repeats), so a flood can't push
   another incident's batch out. A batch sent 5 times without an ack is given
